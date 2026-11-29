@@ -172,7 +172,9 @@ fn redact_urls(text: &str) -> String {
 /// proxy that intercepts TLS breaks login and signaling. `UU_USE_PROXY=1` opts back
 /// into reqwest's standard proxy environment handling.
 pub fn http_client_builder() -> reqwest::ClientBuilder {
-    let builder = reqwest::Client::builder();
+    // UU signs the original method, path and body. A redirect must never replay
+    // that request with account headers or a login ticket at another endpoint.
+    let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
     if proxy_enabled() {
         builder
     } else {
@@ -452,6 +454,57 @@ mod guest_tests {
         assert_eq!(headers["x-param-vn"], "4.45.0.4318");
         assert_eq!(headers["x-param-vc"], "4318");
         assert_eq!(headers["user-agent"], "UURemote/4.45.0 (Windows NT 10.0; Win64; x64)");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod redirect_tests {
+    use super::*;
+    use std::net::TcpListener;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // The destination only listens. Checking its accept queue requires no request data.
+    pub(crate) async fn fixture(status: u16) -> (String, TcpListener) {
+        let destination = TcpListener::bind("127.0.0.1:0").unwrap();
+        destination.set_nonblocking(true).unwrap();
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", origin.local_addr().unwrap());
+        let target = destination.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = origin.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            assert!(stream.read(&mut buf).await.unwrap() > 0);
+            let reply = format!("HTTP/1.1 {status} Redirect\r\nLocation: http://{target}/next\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+            let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+        });
+        (base, destination)
+    }
+
+    pub(crate) fn assert_uncontacted(destination: &TcpListener) {
+        assert_eq!(destination.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[tokio::test]
+    async fn signed_requests_return_the_original_redirect_status() {
+        for status in [301, 302, 303, 307, 308] {
+            let (base, destination) = fixture(status).await;
+            let creds = Credentials { base_url: Some(base), token: "fixture-token".into(),
+                csrf: "fixture-csrf".into(), ..Default::default() };
+            let client = if status == 307 { UUAuthClient::new_guest(creds, "guest".into(), "fixture-guest".into()) }
+                         else { UUAuthClient::new(creds) };
+            let body = serde_json::json!({"token": "fixture-ticket"});
+            let (received, _) = match status {
+                301 => client.assist_get("/fixture").await.unwrap(),
+                302 => client.post_json_url(client.creds.api_base(), "/fixture", &body).await.unwrap(),
+                303 => client.post_json("/fixture", &body).await.unwrap(),
+                307 => client.assist_post("/fixture", Some(&body)).await.unwrap(),
+                _ => client.post_with_timeout("/fixture", Some(&body), std::time::Duration::from_secs(3)).await.unwrap(),
+            };
+            assert_eq!(received, status);
+            assert_uncontacted(&destination);
+        }
     }
 }
 

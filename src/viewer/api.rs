@@ -323,6 +323,13 @@ mod http_tests {
         (url,job)
     }
     fn signer()->UUAuthClient {UUAuthClient::new(Credentials{token:"synthetic-auth".into(),sign_key:"synthetic-key".into(),..Default::default()})}
+    #[tokio::test]
+    async fn signed_device_list_rejects_redirects() {
+        let (base, destination) = crate::auth::redirect_tests::fixture(307).await;
+        let result = Api::new(signer(), &base).device_list().await;
+        assert!(matches!(result, Err(Error::InvalidResponse)));
+        crate::auth::redirect_tests::assert_uncontacted(&destination);
+    }
     fn room(platform:Option<i32>)->JoinData {
         let mut room=parse_join(200,serde_json::from_str(include_str!("../../tests/fixtures/viewer/join.json")).unwrap()).unwrap();
         room.publisher_platform=platform;room
