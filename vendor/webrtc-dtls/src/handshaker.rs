@@ -3,6 +3,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use log::*;
+use rustls::{pki_types::CertificateDer, RootCertStore};
 
 use crate::cipher_suite::*;
 use crate::config::*;
@@ -72,7 +73,7 @@ impl fmt::Display for HandshakeState {
 }
 
 pub(crate) type VerifyPeerCertificateFn =
-    Arc<dyn (Fn(&[Vec<u8>], &[rustls::Certificate]) -> Result<()>) + Send + Sync>;
+    Arc<dyn (Fn(&[Vec<u8>], &[CertificateDer<'static>]) -> Result<()>) + Send + Sync>;
 
 pub(crate) struct HandshakeConfig {
     pub(crate) local_psk_callback: Option<PskCallback>,
@@ -88,8 +89,8 @@ pub(crate) struct HandshakeConfig {
     pub(crate) insecure_skip_verify: bool,
     pub(crate) insecure_verification: bool,
     pub(crate) verify_peer_certificate: Option<VerifyPeerCertificateFn>,
-    pub(crate) server_cert_verifier: Arc<dyn rustls::client::ServerCertVerifier>,
-    pub(crate) client_cert_verifier: Option<Arc<dyn rustls::server::ClientCertVerifier>>,
+    pub(crate) roots_cas: Arc<RootCertStore>,
+    pub(crate) client_cas: Arc<RootCertStore>,
     pub(crate) retransmit_interval: tokio::time::Duration,
     pub(crate) initial_epoch: u16,
     //log           logging.LeveledLogger
@@ -112,11 +113,8 @@ impl Default for HandshakeConfig {
             insecure_skip_verify: false,
             insecure_verification: false,
             verify_peer_certificate: None,
-            server_cert_verifier: Arc::new(rustls::client::WebPkiVerifier::new(
-                rustls::RootCertStore::empty(),
-                None,
-            )),
-            client_cert_verifier: None,
+            roots_cas: Arc::new(RootCertStore::empty()),
+            client_cas: Arc::new(RootCertStore::empty()),
             retransmit_interval: tokio::time::Duration::from_secs(0),
             initial_epoch: 0,
         }

@@ -89,15 +89,14 @@ version = "0.12"
 version = "0.4"
 
 [dependencies.p256]
-version = "0.13"
-features = [
-    "default",
-    "ecdh",
-    "ecdsa",
-]
+version = "0.14"
+default-features = false
+features = ["ecdh", "std"]
 
 [dependencies.p384]
-version = "0.13"
+version = "0.14"
+default-features = false
+features = ["ecdh", "std"]
 
 [dependencies.pem]
 version = "3"
@@ -116,11 +115,12 @@ version = "0.11"
 version = "0.17"
 
 [dependencies.rustls]
-version = "0.21"
-features = ["dangerous_configuration"]
+version = "0.23.46"
+default-features = false
+features = ["ring", "std"]
 
 [dependencies.sec1]
-version = "0.7"
+version = "0.8"
 features = ["std"]
 
 [dependencies.serde]

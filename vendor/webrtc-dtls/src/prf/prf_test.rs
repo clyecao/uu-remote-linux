@@ -33,6 +33,22 @@ fn test_pre_master_secret() -> Result<()> {
 }
 
 #[test]
+fn test_nist_curve_key_agreement() -> Result<()> {
+    for (curve, field_bytes) in [(NamedCurve::P256, 32), (NamedCurve::P384, 48)] {
+        let client = curve.generate_keypair()?;
+        let server = curve.generate_keypair()?;
+        assert_eq!(client.public_key.len(), 1 + 2 * field_bytes);
+        assert_eq!(client.public_key[0], 0x04); // Uncompressed SEC1 point on the wire.
+
+        let from_client = prf_pre_master_secret(&server.public_key, &client.private_key, curve)?;
+        let from_server = prf_pre_master_secret(&client.public_key, &server.private_key, curve)?;
+        assert_eq!(from_client.len(), field_bytes);
+        assert!(from_client == from_server);
+    }
+    Ok(())
+}
+
+#[test]
 fn test_master_secret() -> Result<()> {
     let pre_master_secret = vec![
         0xdf, 0x4a, 0x29, 0x1b, 0xaa, 0x1e, 0xb7, 0xcf, 0xa6, 0x93, 0x4b, 0x29, 0xb4, 0x74, 0xba,

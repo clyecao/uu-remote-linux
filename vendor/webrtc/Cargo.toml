@@ -90,10 +90,6 @@ version = "0.10.1"
 [dependencies.rtp]
 version = "0.10.0"
 
-[dependencies.rustls]
-version = "0.21"
-features = ["dangerous_configuration"]
-
 [dependencies.sctp]
 version = "0.9.1"
 package = "webrtc-sctp"

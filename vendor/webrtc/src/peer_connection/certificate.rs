@@ -88,7 +88,7 @@ impl RTCCertificate {
 
         Ok(Self {
             dtls_certificate: dtls::crypto::Certificate {
-                certificate: vec![rustls::Certificate(x509_cert.serialize_der()?)],
+                certificate: vec![x509_cert.serialize_der()?.into()],
                 private_key,
             },
             expires,

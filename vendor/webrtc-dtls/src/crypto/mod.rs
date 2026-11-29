@@ -13,6 +13,9 @@ use der_parser::oid::Oid;
 use rcgen::KeyPair;
 use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, Ed25519KeyPair};
+use rustls::client::{danger::ServerCertVerifier, WebPkiServerVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{server::WebPkiClientVerifier, RootCertStore};
 
 use crate::curve::named_curve::*;
 use crate::error::*;
@@ -23,7 +26,7 @@ use crate::signature_hash_algorithm::{HashAlgorithm, SignatureAlgorithm, Signatu
 #[derive(Clone, PartialEq, Debug)]
 pub struct Certificate {
     /// DER-encoded certificates.
-    pub certificate: Vec<rustls::Certificate>,
+    pub certificate: Vec<CertificateDer<'static>>,
     /// Private key.
     pub private_key: CryptoPrivateKey,
 }
@@ -37,7 +40,7 @@ impl Certificate {
         let key_pair = cert.get_key_pair();
 
         Ok(Certificate {
-            certificate: vec![rustls::Certificate(cert.serialize_der()?)],
+            certificate: vec![cert.serialize_der()?.into()],
             private_key: CryptoPrivateKey::try_from(key_pair)?,
         })
     }
@@ -55,7 +58,7 @@ impl Certificate {
         let key_pair = cert.get_key_pair();
 
         Ok(Certificate {
-            certificate: vec![rustls::Certificate(cert.serialize_der()?)],
+            certificate: vec![cert.serialize_der()?.into()],
             private_key: CryptoPrivateKey::try_from(key_pair)?,
         })
     }
@@ -88,7 +91,7 @@ impl Certificate {
                     p.tag()
                 )));
             }
-            rustls_certs.push(rustls::Certificate(p.contents().to_vec()));
+            rustls_certs.push(CertificateDer::from(p.into_contents()));
         }
 
         Ok(Certificate {
@@ -107,7 +110,7 @@ impl Certificate {
         for rustls_cert in &self.certificate {
             data.push(pem::Pem::new(
                 "CERTIFICATE".to_string(),
-                rustls_cert.0.clone(),
+                rustls_cert.to_vec(),
             ));
         }
         pem::encode_many(&data)
@@ -426,64 +429,64 @@ pub(crate) fn verify_certificate_verify(
     )
 }
 
-pub(crate) fn load_certs(raw_certificates: &[Vec<u8>]) -> Result<Vec<rustls::Certificate>> {
+pub(crate) fn load_certs(raw_certificates: &[Vec<u8>]) -> Result<Vec<CertificateDer<'static>>> {
     if raw_certificates.is_empty() {
         return Err(Error::ErrLengthMismatch);
     }
 
-    let mut certs = vec![];
-    for raw_cert in raw_certificates {
-        let cert = rustls::Certificate(raw_cert.to_vec());
-        certs.push(cert);
-    }
-
-    Ok(certs)
+    Ok(raw_certificates
+        .iter()
+        .cloned()
+        .map(CertificateDer::from)
+        .collect())
 }
 
 pub(crate) fn verify_client_cert(
     raw_certificates: &[Vec<u8>],
-    cert_verifier: &Arc<dyn rustls::server::ClientCertVerifier>,
-) -> Result<Vec<rustls::Certificate>> {
+    roots: Arc<RootCertStore>,
+) -> Result<Vec<CertificateDer<'static>>> {
     let chains = load_certs(raw_certificates)?;
 
     let (end_entity, intermediates) = chains
         .split_first()
         .ok_or(Error::ErrClientCertificateRequired)?;
 
-    match cert_verifier.verify_client_cert(end_entity, intermediates, std::time::SystemTime::now())
-    {
-        Ok(_) => {}
-        Err(err) => return Err(Error::Other(err.to_string())),
-    };
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = WebPkiClientVerifier::builder_with_provider(roots, provider)
+        .build()
+        .map_err(|err| Error::Other(err.to_string()))?;
+    verifier
+        .verify_client_cert(end_entity, intermediates, UnixTime::now())
+        .map_err(|err| Error::Other(err.to_string()))?;
 
     Ok(chains)
 }
 
 pub(crate) fn verify_server_cert(
     raw_certificates: &[Vec<u8>],
-    cert_verifier: &Arc<dyn rustls::client::ServerCertVerifier>,
+    roots: Arc<RootCertStore>,
     server_name: &str,
-) -> Result<Vec<rustls::Certificate>> {
+) -> Result<Vec<CertificateDer<'static>>> {
     let chains = load_certs(raw_certificates)?;
-    let dns_name = match rustls::server::DnsName::try_from_ascii(server_name.as_ref()) {
-        Ok(dns_name) => dns_name,
-        Err(err) => return Err(Error::Other(err.to_string())),
-    };
+    let server_name =
+        ServerName::try_from(server_name).map_err(|err| Error::Other(err.to_string()))?;
 
     let (end_entity, intermediates) = chains
         .split_first()
         .ok_or(Error::ErrServerMustHaveCertificate)?;
-    match cert_verifier.verify_server_cert(
-        end_entity,
-        intermediates,
-        &rustls::ServerName::DnsName(dns_name.to_owned()),
-        &mut [].into_iter(),
-        &[],
-        std::time::SystemTime::now(),
-    ) {
-        Ok(_) => {}
-        Err(err) => return Err(Error::Other(err.to_string())),
-    };
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = WebPkiServerVerifier::builder_with_provider(roots, provider)
+        .build()
+        .map_err(|err| Error::Other(err.to_string()))?;
+    verifier
+        .verify_server_cert(
+            end_entity,
+            intermediates,
+            &server_name,
+            &[],
+            UnixTime::now(),
+        )
+        .map_err(|err| Error::Other(err.to_string()))?;
 
     Ok(chains)
 }
