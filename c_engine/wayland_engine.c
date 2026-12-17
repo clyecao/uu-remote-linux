@@ -1,5 +1,6 @@
 /* Native Hyprland/wlroots desktop bridge. Protocol XMLs retain upstream licenses. */
 #define _GNU_SOURCE
+#include "dmabuf_frame.h"
 #include "wayland_transform.h"
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
@@ -28,6 +29,7 @@ static struct wl_seat *seat;
 static struct zwlr_screencopy_manager_v1 *copy_manager;
 static struct zwp_linux_dmabuf_v1 *dmabuf;
 static int dmabuf_requested,dmabuf_disabled,dmabuf_reported;
+static int dma_direct_capture;
 static unsigned dmabuf_linear_formats;
 /* GBM is loaded only for explicit opt-in; default builds need no GBM headers. */
 struct gbm_device;
@@ -39,6 +41,8 @@ static struct {
     struct gbm_device *(*create_device)(int);
     void (*device_destroy)(struct gbm_device*);
     struct gbm_bo *(*bo_create)(struct gbm_device*,uint32_t,uint32_t,uint32_t,uint32_t);
+    struct gbm_bo *(*bo_create_with_modifiers2)(struct gbm_device*,uint32_t,uint32_t,uint32_t,
+                                               const uint64_t*,uint32_t,uint32_t);
     void (*bo_destroy)(struct gbm_bo*);
     int (*bo_get_fd)(struct gbm_bo*);
     int (*bo_get_plane_count)(struct gbm_bo*);
@@ -67,11 +71,23 @@ static char *keymap_text;
 static size_t keymap_text_len, keymap_insert;
 static xkb_keycode_t spare_codes[UU_TEXT_SPARE];
 static unsigned spare_count;
-struct output { struct wl_output *handle; char name[128]; int transform,scale; uint32_t width,height; };
+struct output {
+    struct wl_output *handle;
+    char name[128];
+    int transform,scale,x,y,refresh;
+    uint32_t id,width,height;
+    uint64_t revision;
+};
 static struct output outputs[32];
 static unsigned output_count, selected;
 static uint32_t width,height;
-static int initialized;
+static int initialized,niri,hyprland,live_outputs;
+static uint64_t output_revision,selected_revision;
+static double selected_scale;
+
+static int selected_live(void) {
+    return !live_outputs || (outputs[selected].handle && outputs[selected].revision==selected_revision);
+}
 /* Independent slots let the compositor fill the next frame during delivery. */
 struct frame {
     struct zwlr_screencopy_frame_v1 *handle;
@@ -83,6 +99,7 @@ struct frame {
     uint32_t shm_width,shm_height,shm_stride,shm_format;
     uint32_t width,height,stride,format,flags;
     int done,failed,submitted,released;
+    int direct_dma,damage_requested;
     struct zwp_linux_buffer_params_v1 *params;
     struct gbm_bo *bo;
     int bo_fd,dmabuf_used;
@@ -98,7 +115,7 @@ static uint32_t timestamp(void) {
     return (uint32_t)((uint64_t)t.tv_sec*1000+t.tv_nsec/1000000);
 }
 /* Never let a disappearing compositor block a worker indefinitely. */
-static int dispatch_until(int *condition) {
+static int dispatch_until_timeout(int *condition,int timeout_ms) {
     uint32_t start=timestamp();
     while (!*condition) {
         while (wl_display_prepare_read(display)!=0) {
@@ -107,15 +124,36 @@ static int dispatch_until(int *condition) {
         }
         if (wl_display_flush(display)<0) { wl_display_cancel_read(display); return -1; }
         struct pollfd fd={wl_display_get_fd(display),POLLIN,0};
-        int wait=poll(&fd,1,100);
+        int left=timeout_ms-(int)(uint32_t)(timestamp()-start);
+        if(left<=0) { wl_display_cancel_read(display); return 1; }
+        int wait=poll(&fd,1,left<100 ? left:100);
         if (wait>0 && (fd.revents&POLLIN)) {
             if (wl_display_read_events(display)<0) return -1;
             if (wl_display_dispatch_pending(display)<0) return -1;
         } else { wl_display_cancel_read(display); if (wait<0 || fd.revents&(POLLERR|POLLHUP)) return -1; }
-        if ((uint32_t)(timestamp()-start)>3000) return -1;
+        if (!*condition && (uint32_t)(timestamp()-start)>=(uint32_t)timeout_ms) return 1;
     }
     return 0;
 }
+/* Native capture shares this connection with input. Never wait for damage
+ * while owning lock: Rust paces retries outside the engine mutex. */
+static int dispatch_available(int *condition) {
+    while (wl_display_prepare_read(display)!=0) {
+        if (wl_display_dispatch_pending(display)<0) return -1;
+        if (*condition) return 0;
+    }
+    if (wl_display_flush(display)<0) { wl_display_cancel_read(display); return -1; }
+    struct pollfd fd={wl_display_get_fd(display),POLLIN,0};
+    int ready=poll(&fd,1,0);
+    if (ready>0 && (fd.revents&POLLIN)) {
+        if (wl_display_read_events(display)<0 || wl_display_dispatch_pending(display)<0) return -1;
+    } else {
+        wl_display_cancel_read(display);
+        if (ready<0 || (fd.revents&(POLLERR|POLLHUP))) return -1;
+    }
+    return *condition ? 0:1;
+}
+static int dispatch_until(int *condition) { return dispatch_until_timeout(condition,3000)==0 ? 0:-1; }
 static void sync_done(void *data,struct wl_callback *cb,uint32_t serial) { *(int*)data=1; wl_callback_destroy(cb); }
 static const struct wl_callback_listener sync_listener={sync_done};
 static int sync_display(void) {
@@ -279,12 +317,24 @@ int uu_wl_text_ready(void) {
     int ready=initialized && keymap_text && keymap_insert ? (int)spare_count : 0;
     pthread_mutex_unlock(&lock); return ready;
 }
-static void output_geometry(void*d,struct wl_output*o,int32_t x,int32_t y,int32_t w,int32_t h,int32_t sub,const char*m,const char*model,int32_t transform) { ((struct output*)d)->transform=transform; }
+static void output_geometry(void*d,struct wl_output*o,int32_t x,int32_t y,int32_t w,int32_t h,int32_t sub,const char*m,const char*model,int32_t transform) {
+    struct output *output=d;
+    if(output->x!=x || output->y!=y || output->transform!=transform) output->revision=++output_revision;
+    output->x=x;output->y=y;output->transform=transform;
+}
 static void output_mode(void*d,struct wl_output*o,uint32_t f,int32_t w,int32_t h,int32_t rate) {
-    if(f&WL_OUTPUT_MODE_CURRENT) { ((struct output*)d)->width=w; ((struct output*)d)->height=h; }
+    if(!(f&WL_OUTPUT_MODE_CURRENT) || w<=0 || h<=0) return;
+    struct output *output=d;
+    if(output->width!=(uint32_t)w || output->height!=(uint32_t)h || output->refresh!=rate) output->revision=++output_revision;
+    output->width=w;output->height=h;output->refresh=rate;
 }
 static void output_done(void*d,struct wl_output*o) {}
-static void output_scale(void*d,struct wl_output*o,int32_t scale) { if(scale>0 && scale<=16) ((struct output*)d)->scale=scale; }
+static void output_scale(void*d,struct wl_output*o,int32_t scale) {
+    struct output *output=d;
+    if(scale>0 && scale<=16 && output->scale!=scale) {
+        output->scale=scale;output->revision=++output_revision;
+    }
+}
 static void output_name(void*d,struct wl_output*o,const char*name) { snprintf(((struct output*)d)->name,128,"%s",name); }
 static void output_description(void*d,struct wl_output*o,const char*desc) {}
 static const struct wl_output_listener output_listener={output_geometry,output_mode,output_done,output_scale,output_name,output_description};
@@ -305,9 +355,13 @@ static const struct zwp_linux_dmabuf_v1_listener dma_listener={dma_format,dma_mo
 static void global(void*d,struct wl_registry*r,uint32_t id,const char*interface,uint32_t version) {
     if (!strcmp(interface,"wl_shm")) shm=wl_registry_bind(r,id,&wl_shm_interface,1);
     else if (!strcmp(interface,"wl_seat") && !seat) seat=wl_registry_bind(r,id,&wl_seat_interface,1);
-    else if (!strcmp(interface,"wl_output") && output_count<32) {
-        struct output *o=&outputs[output_count++];
-        o->scale=1;
+    else if (!strcmp(interface,"wl_output")) {
+        unsigned index=0;
+        while(index<output_count && outputs[index].handle) index++;
+        if(index==sizeof(outputs)/sizeof(*outputs)) return;
+        if(index==output_count) output_count++;
+        struct output *o=&outputs[index];
+        *o=(struct output){.id=id,.scale=1,.revision=++output_revision};
         o->handle=wl_registry_bind(r,id,&wl_output_interface,version<4?version:4);
         wl_output_add_listener(o->handle,&output_listener,o);
     } else if (!strcmp(interface,"zwp_linux_dmabuf_v1") && dmabuf_requested && version>=3) {
@@ -318,7 +372,17 @@ static void global(void*d,struct wl_registry*r,uint32_t id,const char*interface,
     else if (!strcmp(interface,"zwp_virtual_keyboard_manager_v1")) keyboard_manager=wl_registry_bind(r,id,&zwp_virtual_keyboard_manager_v1_interface,1);
     else if (!strcmp(interface,"zwlr_output_power_manager_v1")) power_manager=wl_registry_bind(r,id,&zwlr_output_power_manager_v1_interface,1);
 }
-static void global_remove(void*d,struct wl_registry*r,uint32_t id) { /* failed captures are returned to caller */ }
+static void global_remove(void*d,struct wl_registry*r,uint32_t id) {
+    for(unsigned i=0;i<output_count;i++) {
+        struct output *output=&outputs[i];
+        if(output->handle && output->id==id) {
+            if(wl_output_get_version(output->handle)>=WL_OUTPUT_RELEASE_SINCE_VERSION) wl_output_release(output->handle);
+            else wl_output_destroy(output->handle);
+            output->handle=NULL;output->name[0]=0;
+            return;
+        }
+    }
+}
 static const struct wl_registry_listener registry_listener={global,global_remove};
 static void power_mode(void*d,struct zwlr_output_power_v1*p,uint32_t mode) {}
 static void power_failure(void*d,struct zwlr_output_power_v1*p) { power_failed=1; }
@@ -341,6 +405,7 @@ static void dma_init(void) {
     GBM_LOAD(bo_get_stride,"gbm_bo_get_stride"); GBM_LOAD(bo_get_offset,"gbm_bo_get_offset");
     GBM_LOAD(bo_get_modifier,"gbm_bo_get_modifier"); GBM_LOAD(bo_map,"gbm_bo_map"); GBM_LOAD(bo_unmap,"gbm_bo_unmap");
 #undef GBM_LOAD
+    *(void**)(&gbm.bo_create_with_modifiers2)=dlsym(gbm.library,"gbm_bo_create_with_modifiers2");
     const char *device=getenv("UU_WAYLAND_DMABUF_DEVICE");
     gbm.fd=open(device && *device ? device:"/dev/dri/renderD128",O_RDWR|O_CLOEXEC);
     if(gbm.fd<0 || !(gbm.device=gbm.create_device(gbm.fd))) dma_disable("render-device");
@@ -372,11 +437,17 @@ static void frame_clear(struct frame *frame) {
     frame->pixels=NULL; frame->map_data=NULL; frame->dmabuf_used=0;
     frame->width=frame->height=frame->stride=frame->format=frame->flags=0;
     frame->done=frame->failed=frame->submitted=0;
+    frame->direct_dma=frame->damage_requested=0;
     frame->dma_format=frame->dma_width=frame->dma_height=0;
 }
 static void buffer_release(void*d,struct wl_buffer*b) { ((struct frame*)d)->released=1; }
 static const struct wl_buffer_listener buffer_listener={buffer_release};
 static void frame_fail(struct frame *frame) { frame->failed=frame->done=frame->submitted=1; }
+static void frame_copy(struct frame *frame,struct wl_buffer *buffer) {
+    if(frame->damage_requested && zwlr_screencopy_frame_v1_get_version(frame->handle)>=2)
+        zwlr_screencopy_frame_v1_copy_with_damage(frame->handle,buffer);
+    else zwlr_screencopy_frame_v1_copy(frame->handle,buffer);
+}
 static void copy_buffer(void*d,struct zwlr_screencopy_frame_v1*f,uint32_t fmt,uint32_t w,uint32_t h,uint32_t s) {
     struct frame *frame=d;
     frame->format=fmt; frame->width=w; frame->height=h; frame->stride=s;
@@ -410,7 +481,7 @@ static void copy_flags(void*d,struct zwlr_screencopy_frame_v1*f,uint32_t value) 
 static void copy_ready(void*d,struct zwlr_screencopy_frame_v1*f,uint32_t hi,uint32_t lo,uint32_t ns) {
     struct frame *frame=d;
     frame->shm_busy=0;
-    if(frame->dmabuf_used) {
+    if(frame->dmabuf_used && !frame->direct_dma) {
         /* GBM READ mapping synchronizes readback, possibly via a staging buffer. */
         uint32_t stride=0;
         frame->pixels=gbm.bo_map(frame->bo,0,0,frame->width,frame->height,1,&stride,&frame->map_data);
@@ -433,7 +504,7 @@ static void copy_dmabuf(void*d,struct zwlr_screencopy_frame_v1*f,uint32_t fmt,ui
 }
 static void submit_shm(struct frame *frame) {
     if(frame->shm_buffer && !frame->shm_busy && !frame->failed) {
-        zwlr_screencopy_frame_v1_copy(frame->handle,frame->shm_buffer); frame->shm_busy=frame->submitted=1;
+        frame_copy(frame,frame->shm_buffer); frame->shm_busy=frame->submitted=1;
     } else frame_fail(frame);
 }
 static void dma_created(void*d,struct zwp_linux_buffer_params_v1*params,struct wl_buffer*buffer) {
@@ -446,7 +517,7 @@ static void dma_created(void*d,struct zwp_linux_buffer_params_v1*params,struct w
         frame->dma_format==0x34325241 ? WL_SHM_FORMAT_ARGB8888:frame->dma_format;
     wl_buffer_add_listener(buffer,&buffer_listener,frame);
     frame->released=0;
-    zwlr_screencopy_frame_v1_copy(frame->handle,buffer); frame->submitted=1;
+    frame_copy(frame,buffer); frame->submitted=1;
 }
 static void dma_failed(void*d,struct zwp_linux_buffer_params_v1*params) {
     struct frame *frame=d;
@@ -454,6 +525,17 @@ static void dma_failed(void*d,struct zwp_linux_buffer_params_v1*params) {
     dma_disable("import"); dma_clear(frame); submit_shm(frame);
 }
 static const struct zwp_linux_buffer_params_v1_listener dma_params_listener={dma_created,dma_failed};
+static struct gbm_bo *dma_allocate(const struct frame *frame) {
+    /* Keep libgbm optional. radeonsi may report INVALID for an implicitly linear allocation. */
+    const uint32_t rendering=1u<<2, use_linear=1u<<4; /* GBM_BO_USE_RENDERING, GBM_BO_USE_LINEAR */
+    const uint64_t linear=0; /* DRM_FORMAT_MOD_LINEAR */
+    if(gbm.bo_create_with_modifiers2) {
+        struct gbm_bo *bo=gbm.bo_create_with_modifiers2(gbm.device,frame->dma_width,frame->dma_height,
+                                                       frame->dma_format,&linear,1,rendering);
+        if(bo) return bo;
+    }
+    return gbm.bo_create(gbm.device,frame->dma_width,frame->dma_height,frame->dma_format,rendering|use_linear);
+}
 static int dma_start(struct frame *frame) {
     if(!dmabuf_requested || dmabuf_disabled || !gbm.device || frame->failed || !frame->shm_buffer ||
        !(dmabuf_linear_formats&dma_format_bit(frame->dma_format))) return 0;
@@ -463,12 +545,12 @@ static int dma_start(struct frame *frame) {
         frame->width=frame->dma_width; frame->height=frame->dma_height;
         frame->format=frame->dma_format==0x34325258 ? WL_SHM_FORMAT_XRGB8888:
             frame->dma_format==0x34325241 ? WL_SHM_FORMAT_ARGB8888:frame->dma_format;
-        zwlr_screencopy_frame_v1_copy(frame->handle,frame->buffer); frame->submitted=1; return 1;
+        frame_copy(frame,frame->buffer); frame->submitted=1; return 1;
     }
     dma_clear(frame);
     /* Single-plane linear RGB only; unsupported imports are asynchronous failures,
        never create_immed protocol errors. No privilege or device probing changes. */
-    frame->bo=gbm.bo_create(gbm.device,frame->dma_width,frame->dma_height,frame->dma_format,(1u<<2)|(1u<<4));
+    frame->bo=dma_allocate(frame);
     frame->bo_fd=-1;
     if(!frame->bo) {dma_disable("allocation"); return 0;}
     uint32_t stride=gbm.bo_get_stride(frame->bo);
@@ -488,6 +570,11 @@ static void copy_buffer_done(void*d,struct zwlr_screencopy_frame_v1*f) {
 }
 static const struct zwlr_screencopy_frame_v1_listener copy_listener={copy_buffer,copy_flags,copy_ready,copy_failed,copy_damage,copy_dmabuf,copy_buffer_done};
 static void request_frame(struct frame *frame) {
+    if(!selected_live() || !outputs[selected].handle) {
+        frame->done=frame->failed=frame->submitted=1;
+        return;
+    }
+    frame->direct_dma=dma_direct_capture;
     /* Initial milestone: video excludes cursor, viewer draws its own pointer. */
     frame->handle=zwlr_screencopy_manager_v1_capture_output(copy_manager,0,outputs[selected].handle);
     zwlr_screencopy_frame_v1_add_listener(frame->handle,&copy_listener,frame);
@@ -518,7 +605,7 @@ static void reset(void) {
     pointer=NULL; keyboard=NULL; xkb=NULL; keymap=NULL; key_state=NULL;
     power_manager=NULL; power=NULL; power_failed=0;
     dmabuf=NULL; dmabuf_requested=dmabuf_disabled=dmabuf_reported=0; dmabuf_linear_formats=0;
-    pending=0; output_count=0; initialized=0; memset(outputs,0,sizeof(outputs));
+    pending=0; output_count=0; initialized=0; output_revision=selected_revision=0; selected_scale=0; memset(outputs,0,sizeof(outputs));
     memset(held_keys,0,sizeof(held_keys));
     free(keymap_text); keymap_text=NULL; keymap_text_len=keymap_insert=0; spare_count=0;
 }
@@ -526,6 +613,12 @@ int uu_wl_init(int32_t *w,int32_t *h) {
     pthread_mutex_lock(&lock);
     if(initialized) { *w=width; *h=height; pthread_mutex_unlock(&lock); return 0; }
     int result=-1;
+    const char *niri_sock=getenv("NIRI_SOCKET");
+    const char *hypr_sig=getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    niri=niri_sock && *niri_sock;
+    hyprland=!niri && hypr_sig && *hypr_sig;
+    const char *multi=getenv("UU_WAYLAND_MULTISCREEN");
+    live_outputs=(hyprland || niri) && multi && !strcmp(multi,"1");
     const char *dma=getenv("UU_WAYLAND_DMABUF"); dmabuf_requested=dma && !strcmp(dma,"1");
     display=wl_display_connect(NULL); if (!display) goto end;
     registry=wl_display_get_registry(display);
@@ -537,14 +630,19 @@ int uu_wl_init(int32_t *w,int32_t *h) {
        through uinput; screencopy + virtual keyboard are still enough to capture. */
     if(!shm || !seat || !copy_manager || !output_count) goto end;
     const char *name=getenv("UU_WAYLAND_OUTPUT"); selected=0;
-    if(name && *name) {
-        for(selected=0;selected<output_count;selected++) if(!strcmp(outputs[selected].name,name)) break;
-        if(selected==output_count) goto end;
+    for(selected=0;selected<output_count;selected++) {
+        const struct output *o=&outputs[selected];
+        if(o->handle && (!name || !*name || !strcmp(o->name,name)) &&
+           uu_output_transform_supported(o->transform,niri,hyprland,o->width,o->height)) break;
     }
-    if(!uu_output_transform_supported(outputs[selected].transform,getenv("NIRI_SOCKET")!=NULL)) goto end;
-    width=outputs[selected].width; height=outputs[selected].height;
-    if(outputs[selected].transform&1) {uint32_t t=width;width=height;height=t;}
-    if(!width || !height || width>16384 || height>16384 || (uint64_t)width*height*4>256*1024*1024) goto end;
+    const char *demand=getenv("UU_WAYLAND_DEMAND");
+    if(selected==output_count && live_outputs && (!demand || strcmp(demand,"1"))) {
+        for(selected=0;selected<output_count;selected++) {
+            const struct output *o=&outputs[selected];
+            if(o->handle && uu_output_transform_supported(o->transform,niri,hyprland,o->width,o->height)) break;
+        }
+    }
+    if(selected==output_count) goto end;
     if(power_manager) {
         power=zwlr_output_power_manager_v1_get_output_power(power_manager,outputs[selected].handle);
         zwlr_output_power_v1_add_listener(power,&power_listener,NULL);
@@ -573,21 +671,39 @@ int uu_wl_init(int32_t *w,int32_t *h) {
         keymap_insert=symbols_close(keymap_text);
         spare_count=find_spare_codes(spare_codes,UU_TEXT_SPARE);
     }
+    /* Read dimensions and revision after the last sync_display() so they stay consistent
+       even if unrelated output metadata changed during keymap upload. */
+    const struct output *chosen=&outputs[selected];
+    if(!chosen->handle || !uu_output_transform_supported(chosen->transform,niri,hyprland,chosen->width,chosen->height)) goto end;
+    width=chosen->width; height=chosen->height;
+    if(chosen->transform&1) {uint32_t t=width;width=height;height=t;}
+    if(!width || !height || width>16384 || height>16384 || (uint64_t)width*height*4>256*1024*1024) goto end;
+    selected_revision=chosen->revision;
     initialized=1; *w=width; *h=height; result=0;
 end:
     if(result!=0) reset();
     pthread_mutex_unlock(&lock); return result;
 }
+int uu_wl_output_valid(void) {
+    pthread_mutex_lock(&lock);
+    int ready=0;
+    int valid=initialized && dispatch_available(&ready)>=0 && selected_live();
+    pthread_mutex_unlock(&lock);
+    return valid;
+}
 /* Switch the pointer binding and main-process capture atomically; encoder subprocesses
    select their own output via UU_WAYLAND_OUTPUT. Keyboard identity stays unchanged. */
-int uu_wl_select_output(const char *name,uint32_t expected_w,uint32_t expected_h) {
+static int select_output(const char *name,uint32_t expected_w,uint32_t expected_h,double scale) {
     pthread_mutex_lock(&lock); int result=-1;
-    if(!initialized || !name || sync_display()!=0) goto end;
+    if(!initialized || !name || !*name || sync_display()!=0 || sync_display()!=0) goto end;
     unsigned target;
-    for(target=0;target<output_count;target++) if(!strcmp(outputs[target].name,name)) break;
-    if(target==output_count || !uu_output_transform_supported(outputs[target].transform,getenv("NIRI_SOCKET")!=NULL)) goto end;
-    uint32_t w=outputs[target].width,h=outputs[target].height;
-    if(outputs[target].transform&1) {uint32_t t=w;w=h;h=t;}
+    for(target=0;target<output_count;target++) if(outputs[target].handle && !strcmp(outputs[target].name,name)) break;
+    if(target==output_count) goto end;
+    const struct output *output=&outputs[target];
+    const uint64_t revision=output->revision;
+    uint32_t w=output->width,h=output->height;
+    if(!uu_output_transform_supported(output->transform,niri,hyprland,w,h)) goto end;
+    if(output->transform&1) {uint32_t t=w;w=h;h=t;}
     if(w!=expected_w || h!=expected_h || !w || !h || w>16384 || h>16384 || (uint64_t)w*h*4>256*1024*1024) goto end;
     struct zwlr_virtual_pointer_v1 *next=NULL;
     if(pointer_manager) {
@@ -595,10 +711,14 @@ int uu_wl_select_output(const char *name,uint32_t expected_w,uint32_t expected_h
         if(!next) goto end;
         if(sync_display()!=0) {zwlr_virtual_pointer_v1_destroy(next);goto end;}
     }
+    if(!output->handle || output->revision!=revision) {
+        if(next) zwlr_virtual_pointer_v1_destroy(next);
+        goto end;
+    }
     for(unsigned i=0;i<2;i++) { frame_clear(&frames[i]); dma_clear(&frames[i]); shm_clear(&frames[i]); }
     pending=0;
     if(pointer) zwlr_virtual_pointer_v1_destroy(pointer);
-    pointer=next; selected=target; width=w; height=h;
+    pointer=next; selected=target; selected_revision=revision; selected_scale=scale; width=w; height=h;
     if(power) { zwlr_output_power_v1_destroy(power); power=NULL; }
     power_failed=0;
     if(power_manager) {
@@ -609,10 +729,16 @@ int uu_wl_select_output(const char *name,uint32_t expected_w,uint32_t expected_h
 end:
     pthread_mutex_unlock(&lock); return result;
 }
+int uu_wl_select_output(const char *name,uint32_t expected_w,uint32_t expected_h) {
+    return select_output(name,expected_w,expected_h,0);
+}
+int uu_wl_select_output_scaled(const char *name,uint32_t expected_w,uint32_t expected_h,double scale) {
+    return select_output(name,expected_w,expected_h,scale);
+}
 int uu_wl_wake(void) {
     pthread_mutex_lock(&lock); int result=-1;
     /* Output power management is optional; missing it must not block screencopy. */
-    if(initialized && (!power || power_failed)) {
+    if(initialized && (!power || power_failed || !selected_live())) {
         /* No power manager, or the compositor refused the mode (outputs without DPMS,
            headless outputs): streaming continues, the screen simply stays as it is. */
         result=0;
@@ -623,12 +749,51 @@ int uu_wl_wake(void) {
     }
     pthread_mutex_unlock(&lock); return result;
 }
+/* The callback borrows the DMA-BUF under the capture lock. It must finish GPU
+ * reads before returning; only then may this buffer be reused by the compositor. */
+int uu_wl_capture_dmabuf(int (*consume)(const UuDmaFrame*,void*),void *context,int damage) {
+    pthread_mutex_lock(&lock);
+    int result=-1;
+    struct frame *frame=&frames[pending];
+    if(!initialized || !selected_live() || !consume || !dmabuf_requested || dmabuf_disabled) goto end;
+    if(outputs[selected].transform!=WL_OUTPUT_TRANSFORM_NORMAL) goto end;
+    dma_direct_capture=1;
+    if(frame->handle && (!frame->direct_dma || frame->damage_requested!=damage)) frame_clear(frame);
+    if(!frame->handle) { frame->damage_requested=damage; request_frame(frame); }
+    int waited=frame->done ? 0:dispatch_available(&frame->done);
+    if(waited==1) { result=1; goto end; } /* Keep the pending damage request alive. */
+    if(waited!=0 || !selected_live() || frame->failed || !frame->dmabuf_used ||
+       !frame->bo || frame->bo_fd<0 || (frame->flags&ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT)) goto clear;
+    uint32_t stride=gbm.bo_get_stride(frame->bo);
+    uint32_t offset=gbm.bo_get_offset(frame->bo,0);
+    uint64_t size=(uint64_t)offset+(uint64_t)stride*frame->height;
+    if(!frame->width || !frame->height || stride<(uint64_t)frame->width*4 || size>UINT32_MAX ||
+       gbm.bo_get_plane_count(frame->bo)!=1 || gbm.bo_get_modifier(frame->bo)!=0) goto clear;
+    UuDmaFrame dma={.fd=frame->bo_fd,.fourcc=frame->dma_format,
+        .width=frame->width,.height=frame->height,.stride=stride,
+        .offset=offset,.size=(uint32_t)size,
+        .modifier=gbm.bo_get_modifier(frame->bo)};
+    result=consume(&dma,context);
+clear:
+    frame_clear(frame);
+    pending=1-pending;
+end:
+    dma_direct_capture=0;
+    pthread_mutex_unlock(&lock);
+    return result;
+}
+int uu_wl_capture_dmabuf_cancel(void) {
+    pthread_mutex_lock(&lock);
+    if(frames[pending].direct_dma) frame_clear(&frames[pending]);
+    pthread_mutex_unlock(&lock);
+    return 0;
+}
 int uu_wl_capture(uint8_t *out,size_t length) {
     pthread_mutex_lock(&lock);
     int result=-1,retried=0;
 retry:;
     struct frame *frame=&frames[pending];
-    if(!initialized || length!=(size_t)width*height*4) goto end;
+    if(!initialized || !selected_live() || length!=(size_t)width*height*4) goto end;
     if(!frame->handle) request_frame(frame);
     if(dispatch_until(&frame->done)!=0) goto end;
     if(frame->failed && frame->dmabuf_used && !retried) {
@@ -638,19 +803,22 @@ retry:;
         for(unsigned i=0;i<2;i++) { frame_clear(&frames[i]); dma_clear(&frames[i]); }
         pending=0; goto retry;
     }
-    if(frame->failed || !frame->pixels || frame->width!=outputs[selected].width || frame->height!=outputs[selected].height) goto end;
+    if(!selected_live() || frame->failed || !frame->pixels) goto end;
+    const int transform=uu_capture_transform(outputs[selected].transform,niri,hyprland,
+        outputs[selected].width,outputs[selected].height,frame->width,frame->height);
+    if(transform<0) goto end;
     zwlr_screencopy_frame_v1_destroy(frame->handle); frame->handle=NULL;
     const char *pipeline=getenv("UU_WAYLAND_PIPELINE");
     if(!pipeline || strcmp(pipeline,"0")) {
         struct frame *next=&frames[1-pending];
         request_frame(next);
         /* Submit the next GPU copy before copying/delivering these CPU pixels. */
-        if(dispatch_until(&next->submitted)!=0 || wl_display_flush(display)<0) goto end;
+        if(dispatch_until(&next->submitted)!=0 || !selected_live() || wl_display_flush(display)<0) goto end;
     }
     {
         for(uint32_t y=0;y<height;y++) {
             uint8_t *row=out+(size_t)y*width*4;
-            if(outputs[selected].transform==WL_OUTPUT_TRANSFORM_NORMAL &&
+            if(transform==WL_OUTPUT_TRANSFORM_NORMAL &&
                frame->format!=WL_SHM_FORMAT_XBGR8888 && frame->format!=WL_SHM_FORMAT_ABGR8888) {
                 uint32_t sy=(frame->flags&ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT)?height-1-y:y;
                 memcpy(row,(uint8_t*)frame->pixels+(size_t)sy*frame->stride,width*4);
@@ -658,7 +826,7 @@ retry:;
             }
             for(uint32_t x=0;x<width;x++) {
                 uint32_t sx=x,sy=y,sw=frame->width,sh=frame->height;
-                uu_source_pixel(outputs[selected].transform,sw,sh,x,y,&sx,&sy);
+                uu_source_pixel(transform,sw,sh,x,y,&sx,&sy);
                 if(frame->flags&ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT) sy=sh-1-sy;
                 const uint8_t *pixel=(uint8_t*)frame->pixels+(size_t)sy*frame->stride+sx*4;
                 memcpy(row+x*4,pixel,4);
@@ -676,18 +844,22 @@ end:
 }
 int uu_wl_move(int32_t x,int32_t y,int relative) {
     pthread_mutex_lock(&lock); int result=-1;
+    if(initialized && live_outputs) {
+        int ready=0;
+        if(dispatch_available(&ready)<0 || !selected_live()) goto end;
+    }
     /* -2: no virtual pointer at all, so the caller may use uinput; -1 stays a real failure. */
     if(initialized && !pointer) { result=-2; goto end; }
     if(initialized) {
         if(relative) {
             /* UU reports pixels (source DPR=1); Wayland motion is in logical points. */
-            double scale=outputs[selected].scale;
+            double scale=selected_scale>0 ? selected_scale:outputs[selected].scale;
             zwlr_virtual_pointer_v1_motion(pointer,timestamp(),wl_fixed_from_double(x/scale),wl_fixed_from_double(y/scale));
         }
         else if(x>=0 && y>=0 && x<(int32_t)width && y<(int32_t)height) {
             uint32_t sx,sy,sw=outputs[selected].width,sh=outputs[selected].height;
             /* niri/Smithay applies the output transform to absolute device coordinates. */
-            if(getenv("NIRI_SOCKET")) uu_source_pixel(outputs[selected].transform,sw,sh,x,y,&sx,&sy);
+            if(niri) uu_source_pixel(outputs[selected].transform,sw,sh,x,y,&sx,&sy);
             else {sx=x;sy=y;sw=width;sh=height;}
             zwlr_virtual_pointer_v1_motion_absolute(pointer,timestamp(),sx,sy,sw,sh);
         }
@@ -698,6 +870,10 @@ end: pthread_mutex_unlock(&lock); return result;
 }
 int uu_wl_button(int button,int pressed) {
     pthread_mutex_lock(&lock); int result=-1;
+    if(initialized && live_outputs && pressed) {
+        int ready=0;
+        if(dispatch_available(&ready)<0 || !selected_live()) goto end;
+    }
     if(initialized && !pointer) { goto end; } /* no virtual pointer: report failure so the caller falls back to uinput */
     if(initialized) {
         if(button>=4 && button<=7) {

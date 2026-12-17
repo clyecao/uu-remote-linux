@@ -4,10 +4,11 @@
 
 > **写在前面**
 >
-> 网易 UU 远程非常好用，但官网一直没有 Linux 版本。于是我借助 Claude 和 Codex，写了这个开源的 Linux 被控端：
+> 这个项目开始时，网易 UU 远程官网还没有发布 Linux 版本。于是我借助 Claude 和 Codex，写了这个开源的 Linux 被控端：
 > 装上之后，就能用官方的 Mac / Windows / 手机客户端远程控制你的 Linux 电脑。
 > 现在还附带一个**实验性 Linux 控制端** `uuremote-viewer`：在 Linux 上用 UU 账号远控官方 Windows / Mac 被控端或本项目主机
 > （桌面、文件传输、终端、端口映射、远程协助，详见[下文](#实验性原生控制端uuremote-viewer)）。
+> 控制端也支持连接官方 Linux 被控端的桌面。
 > 没有桌面的**群晖 / NAS** 也能用 Docker 部署：[部署指南](docs/deploy-nas-docker.md)，镜像 [`ghcr.io/vallierdev/uu-remote-linux`](https://github.com/VallierDev/uu-remote-linux/pkgs/container/uu-remote-linux)。
 >
 > 这是个人兴趣项目，**与网易无关，也不是官方客户端**。如果网易认为本项目侵权或有不妥，
@@ -23,7 +24,15 @@
 
 启动器图标使用系统主题的符号图标，避免缺少 emoji 字体时显示方框。
 
-已登录的图形主机会上报系统壁纸，供官方客户端的设备卡片在未连接时显示背景图（不是桌面窗口截图）。支持 GNOME/Cinnamon、KDE、Xfce 和 Hyprland 下的 Omarchy（自动跟随当前壁纸）；每 60 秒检查一次，内容不变则不重复上传。其他桌面可用 `UU_WALLPAPER=/绝对路径/图片.png` 指定 PNG/JPEG/WebP；`UU_WALLPAPER_UPLOAD=0` 关闭。访客和无桌面模式跳过上报。协议依据与限制见 [设备壁纸上报](docs/wallpaper-protocol.md)。
+Omarchy 4.6 或更新版本可在解压后的发行包或源码目录中运行以下命令，安装或修复启动图标：
+
+```sh
+./contrib/omarchy/install-icons.sh
+```
+
+脚本会补齐 Papercraft、Arcade 和 Original 的启动图标，保留已有的自定义模板。若启动项已有自定义图标，脚本只补齐缺少的变体。通过 `./install.sh` 升级旧版前，可先运行图标脚本来备份现有的发行包图标。备份保存在 `~/.local/state/uu-remote-linux/icon-backups/`（如设置了 `XDG_STATE_HOME`，则使用该目录），渲染失败时会还原。如果当前图标集没有这个应用的图标，可切换至 Papercraft、Arcade 或 Original 后重试。
+
+已登录的图形主机会上报系统壁纸，供官方客户端的设备卡片在未连接时显示背景图（不是桌面窗口截图）。支持 GNOME/Cinnamon、KDE、Xfce 和 Hyprland 下的 Omarchy（自动跟随当前壁纸）；每 60 秒检查一次，内容不变则不重复上传。WebP 壁纸在上传前用 FFmpeg 转成 JPEG。其他桌面可用 `UU_WALLPAPER=/绝对路径/图片.png` 指定 PNG/JPEG/WebP；`UU_WALLPAPER_UPLOAD=0` 关闭。访客和无桌面模式跳过上报。协议依据与限制见 [设备壁纸上报](docs/wallpaper-protocol.md)。
 
 在控制端的 **设置 → 常规 → 外观**，或主机 / 工具窗口的齿轮设置按钮中选择 **跟随系统 / 浅色 / 深色**（默认跟随系统）。
 选择保存在 `$XDG_CONFIG_HOME/uuremote/theme`（默认 `~/.config/uuremote/theme`）。
@@ -63,6 +72,7 @@ UU_LANG=en uuremote-server
 | 远程协助（实验性） | 像官方客户端一样，把**设备 ID + 验证码**发给别人，对方在 UU「开始协助」里输入即可连接；登录前（访客身份）和登录后都能用，见下文 |
 | 远程桌面 | H.264 视频，NVIDIA 显卡用 NVENC 硬件编码，否则用 libx264；查看端绘制本地鼠标，不会出现双光标 |
 | 鼠标 / 键盘 | 绝对/相对移动、点击、滚轮、按键；修复了网络延迟导致的按键连发；Wayland 下可用 uinput 虚拟键鼠（不依赖键盘布局，见下文） |
+| 手机按键映射 | 安卓 UU「按键映射」中的单键、组合键和鼠标按键通过现有桌面输入后端注入 |
 | Mac 快捷键 | **推荐**：在 Mac 远控窗口菜单里关闭「使用 macOS 快捷键」，之后和在 Mac 上一样：Cmd+C/V/A/F/X/Z 是复制、粘贴、全选、查找、剪切、撤销（终端里 Cmd+C/V 自动变成 Ctrl+Shift+C/V），Ctrl+C 在终端里始终是中断。保持开启时，客户端会把 Cmd 和 Ctrl 都当成 Ctrl 发送：终端里 Ctrl+V / Cmd+V 自动转成粘贴，Ctrl+C 是中断，复制用 Cmd+Shift+C（X11） |
 | 鼠标指针样式 | 远端指针形状实时同步（X11） |
 | 剪贴板 | 双向文本同步；Wayland 手机输入法输入通过剪贴板兜底粘贴，见下文 |
@@ -71,7 +81,7 @@ UU_LANG=en uuremote-server
 | 声音 | 采集系统声音（PulseAudio / PipeWire），Opus 编码传到控制端 |
 | 文件传输 | 上传、下载（含文件夹）、新建文件夹、重命名、删除；iOS 直接上传使用默认接收目录（当前用户的主目录） |
 | 终端 | 官方「终端」工具，PTY 会话，支持多会话、重命名、结束会话和列表自动刷新；重连后旧连接的输入和断开消息不会影响当前会话 |
-| 锁屏与自动解锁 | 向控制端上报锁屏状态；开启「自动解锁被控端」后，通过 PAM 校验密码并解锁当前会话 |
+| 锁屏与自动解锁 | 向控制端上报锁屏状态；开启「自动解锁被控端」后，通过 PAM 校验密码并解锁当前会话；Windows 控制端没有该入口，可开启主机侧兜底解锁（默认关，见「锁屏与自动解锁」） |
 | 远程结束后自动锁屏 | 设置保存在本机，重连后依然生效 |
 | 被控端静音运行 | 主机扬声器静音，控制端照常能听到声音；结束后恢复原来的音量设置 |
 | 系统操作 | 锁屏、显示桌面、任务管理器（系统监视器）、重启、关机（通过 `systemctl`，需要当前用户有 polkit 权限：通常本机有活动的图形会话即可；没有权限时直接失败并记日志，不会在被控端弹出密码框） |
@@ -107,6 +117,8 @@ Wayland 下的限制：默认采集单屏，Hyprland 可按上文启用切屏；
 
 **手机控制端触控（GNOME）**：Android/iOS 控制端在触控模式下把手指当作左键拖动发送，在桌面上会选中文字。Portal 后端下被控端按每次按下判断：0.45 秒内移动超过几个像素即平滑滚动（`NotifyPointerAxis`，内容跟随手指，终端里同样有效，最后一个事件让客户端可以惯性滑动）；按住不动则像鼠标拖动一样选中；短按为点击。此模式无需触摸屏授权。`UU_TOUCH_INPUT=touch` 改为把拖动按单指触控在 Portal 触摸屏上重放，门户提供触摸屏设备类型时被控端会一并申请；此前保存的授权只恢复键盘和指针，因此第一次拖动时会在后台再申请一次（GNOME 共享对话框，手机画面中也能看到，授权超时后自动关闭），同意同一显示器后无需重连即切换为触控。不会预先删除已保存的授权，每次运行最多申请一次。`UU_TOUCH_INPUT=0` 保持鼠标拖动。
 
+**GNOME PBP 多屏**：若同一面板的两个输入在 GNOME 中报告相同的显示器身份，切到无法单独恢复授权的半屏时，首次需在本机选中该半屏。只要 GNOME 保留授权，会话可挂起供切回或重连复用。锁屏使该会话关闭后，会恢复到可用已保存授权的同组屏幕；若帧尺寸不同，需重新连接。为避免自动弹出授权窗口，这个半屏保留获准时的光标模式。
+
 **Wayland 手机输入法打字与剪贴板**：Wayland 下手机端输入法提交的文字（`text_input`）优先通过虚拟键盘空闲键码上屏；GNOME（Portal）下，当前输入源为拉丁 xkb 布局时，可打印 ASCII 直接以 keysym 输入（由 Mutter 选择按键和 Shift 层级）；其他文字、KDE 以及键码耗尽的环境自动通过「写系统剪贴板 + 触发 `Shift+Insert`（或 `UU_WAYLAND_PASTE_KEY=ctrl_v`）」兜底粘贴。VTE 终端的 `Shift+Insert` 粘贴的是 PRIMARY 选区，因此 ASCII 改为直接输入。**注意**：此兜底过程会覆盖被控端原有的剪贴板内容，且会被双向同步回传到控制端剪贴板；设置 `UU_WAYLAND_TEXT=0` 可完全关闭 Wayland 文字输入及该粘贴兜底。
 
 GNOME 缩放桌面在使用 Portal 原生键鼠时，若支持 `ConnectToEIS` 和屏幕 `mapping_id`，通过同一授权会话的 EIS 接口注入输入，按匹配的区域与实际帧尺寸分别映射横纵坐标，没有固定分辨率或缩放倍率，可避免 `NotifyPointerMotionAbsolute` 在缩放时拒绝坐标。Portal 构建需要 libei ≥ 1.1。缺少 EIS 支持时保留旧输入路径及其既有缩放限制；其他初始化错误会明确报告并触发会话恢复。EIS 连接成功后全部输入统一使用 EIS。只采集画面或使用 uinput 时不会初始化 EIS；缺少可选的逻辑尺寸也不阻断采集。键盘沿用项目现有的 Windows VK → evdev 映射。恢复时保持编码器的采集帧尺寸不变，允许缩放后的逻辑尺寸变化。GNOME 显示配置变化后，已推流的 Portal 采集若持续「暂停且无有效格式」，会在关联通知后的 200 毫秒宽限结束后提前进入现有恢复流程；正常重协商恢复会取消提前判定，连续通知不会推迟同次异常的判定。未收到相关通知时保留五秒兜底；静态画面或有效格式下的暂停不会触发恢复。Ubuntu 26.04、GNOME Wayland 单屏 3840×2160 已实测保持连接切换 200%→166.67%→200%，恢复后画面持续更新且鼠标可控制全屏；切换期间会短暂停顿、黑屏后恢复，五秒是兜底判定阈值，并非总恢复时间。提前恢复的测量结果和验证范围见 [#35](../../pull/35)。此路径仍需实机验证锁屏恢复；多屏、连接中改变分辨率及旋转/镜像变换不属于本次修复范围。 捕获设置协议仍为版本 4：对客户端上报的分辨率统一使用像素坐标、DPR 为 1；Portal 逻辑尺寸仅用于本地输入映射。
@@ -114,6 +126,8 @@ GNOME 缩放桌面在使用 Portal 原生键鼠时，若支持 `ConnectToEIS` �
 GNOME Portal 的控制通道不再等待授权窗口或第一帧画面：先通知客户端当前选择桌面，再上报锁屏状态、接收官方客户端的「自动解锁被控端」请求。官方 Android 客户端需要桌面目标通知才会进入自动解锁流程，因此该通知不能等待采集就绪；真实屏幕尺寸、编码信息及采集权限仍按实际就绪状态上报。请在客户端启用自动解锁，使用当前 Linux 用户的登录密码；主机通过 PAM 验证后解锁当前 GNOME 会话、请求点亮屏幕，并恢复同一 Portal 会话中的画面、键鼠和剪贴板。首次授权或权限被撤销时仍需本机确认。物理或逻辑分辨率变化后需要重连。
 
 桌面锁屏且尚未建立 Portal 时（冷连接），主机也会建立控制通道：上报锁屏状态并接受自动解锁，解锁后再恢复画面、键鼠和剪贴板。Portal 等待就绪期间，主机默认通过已协商的视频轨每秒发送一帧生成的纯黑画面，让官方 iPhone 客户端进入自动解锁流程，无需额外配置。Ubuntu GNOME Wayland 上已用官方 Mac 客户端验证；iPhone 4.42.0 的 H.265 冷连接完成了同一实验二进制「开启黑帧成功 → 关闭失败 → 再开成功」对照（[#29](../../issues/29)）。**局限**：黑帧不是真实 GNOME 锁屏画面，也不支持在锁屏界面操作原生键鼠；需要在 UU 客户端 控制中心 → 安全 → 自动解锁被控端 中启用自动解锁并输入密码。若本机没有已保存的 Portal 授权，解锁后仍需本机确认授权才能显示真实桌面。
+
+**Windows 控制端的兜底解锁**：官方「自动解锁被控端」仅在 macOS / iOS / Android 控制端发起时生效，Windows 控制端不会发送解锁请求，桌面锁屏时只能停在黑帧。`uuremote-server set-unlock on` 开启主机侧兜底：每次桌面连接建立后延时 4 秒复查锁状态（安卓 / Mac 自己的自动解锁先跑，已解锁、状态未知、或本次连接已经发过解锁请求的都跳过——发过就说明控制端在走密码校验，密码被错时兜底也不会去绕过它），仍锁屏就以内置的 `loginctl unlock-session` 直接解除当前会话的锁屏，不做密码校验，随后恢复同一会话的画面、键鼠和剪贴板；日志只记结果（`Local unlock on connect: result=…`）。`host_settings.json` 里的 `local_unlock` 在每次桌面连接时读盘，写完下一条连接即生效，无需重启服务；`set-unlock off`（默认）恢复原行为。官方帮助文档口径：自动密码功能不支持 Windows 主控端发起（uuyc.163.com 被控端锁屏验证说明）。**安全提示**：开启后任何登录同一 UU 账号的设备连入桌面都会直接无密码解锁屏幕，是否开启由你决定（见「安全与隐私」）。
 
 KDE Plasma（KWin）的 Portal 采集在锁屏后仍会继续。主机默认在锁屏时也打开采集，冷连接可以直接看到真实锁屏界面，并用远程键盘输入密码，不再只发黑帧（[#227](../../issues/227)、[#229](../../pull/229)）。`UU_LOCKED_CAPTURE=0` 关闭这一行为，回到黑帧和自动解锁的路径。KDE 判断依赖 systemd 用户环境里的 `XDG_CURRENT_DESKTOP` 或 `XDG_SESSION_DESKTOP`，两者都没有时回落到黑帧行为，可以手动设 `UU_LOCKED_CAPTURE=1` 开启。锁屏时 Portal 指针输入仍会被拦截，键盘通过 uinput 注入，可以输入密码。GNOME 不适用这一段，Mutter 在锁屏时关闭 Portal 会话，仍走上面的黑帧和自动解锁。
 
@@ -127,7 +141,7 @@ KDE Plasma（KWin）的 Portal 采集在锁屏后仍会继续。主机默认在�
 
 原生 Wayland 后端需要合成器提供 `wlr-output-power-management` 才能唤醒已关闭的屏幕；缺少该协议不影响采集和编码。视频启动及运行期间，屏幕保活失败仅记录警告并在下轮重试，不终止视频；实际采集、编码或发送错误仍按原逻辑处理。
 
-原生 Wayland 实验选项：`UU_WAYLAND_PIPELINE=0` 可关闭流水线做对照。`UU_WAYLAND_DMABUF=1` 显式尝试 dma-buf→GBM CPU 映射（默认关闭，需要运行时 libgbm；可用 `UU_WAYLAND_DMABUF_DEVICE` 指定 render node，默认 `/dev/dri/renderD128`）。仅支持显式线性修饰符、单平面 8-bit RGB，失败回退 SHM；virgl VM 中只验证了回退，成功导入/映射和硬件加速均未验证。这不是零拷贝 VAAPI 路径；选择 `UU_VIDEO_ENCODER=vaapi` 时仍由 FFmpeg 上传 CPU 帧。
+原生 Wayland 实验选项：`UU_WAYLAND_PIPELINE=0` 可关闭流水线做对照。`UU_WAYLAND_DMABUF=1` 启用可选的 DMA-BUF 采集，需要运行时 libgbm。`UU_WAYLAND_DMABUF_DEVICE` 可指定渲染节点，默认 `/dev/dri/renderD128`。仅支持显式线性修饰符、单平面 8-bit RGB，失败回退 SHM。FFmpeg 管线通过 GBM 映射读取采集帧，另可启用[进程内 VAAPI](docs/wayland-vaapi.md)直接导入 DMA-BUF。Radeon 680M 已用 Sway 和 Hyprland 虚拟输出验证 H.264 编码及回退。
 首次连接时，桌面会弹窗请求「远程桌面 / 屏幕共享」授权，同意后会记住授权。
 
 ### 多显示器切换（实验性）
@@ -138,9 +152,9 @@ KDE Plasma（KWin）的 Portal 采集在锁屏后仍会继续。主机默认在�
 
 X11 会话默认把所有显示器拼成一张画面。设置 `UU_X11_MULTISCREEN=1` 后，主机按 `xrandr --listmonitors` 列出各个显示器，控制端可选择其中一块，只采集该区域，绝对鼠标坐标加上该屏幕在桌面中的偏移；默认屏幕为主显示器，`UU_X11_OUTPUT` 可指定其他屏幕（如 `HDMI-1`）。显示器布局在主机启动时读取，改动后需重启服务。此模式下控制端的「分辨率」改为缩放画面，不再修改显示模式。实验性：目前只有单元测试与 Xvfb 虚拟显示器实测，尚未经官方客户端实机验收。
 
-切屏复用同一条视频轨道，过渡期间暂停输入，发送新屏首帧后恢复；采集或编码失败、等待首帧超时会请求恢复原屏。Hyprland 通过 `hyprctl` 枚举未旋转的显示器，显示器插拔或布局变化后需重启服务。已在 Omarchy / Hyprland 上用官方手机客户端实测 2560×1440（125%）与 1920×1080（133.33%）双屏切换及点击。
+切屏复用同一条视频轨道，过渡期间暂停输入，发送新屏首帧后恢复；采集或编码失败、等待首帧超时会请求恢复原屏。Hyprland 在每次建立桌面连接时读取显示器清单，连接中也会检查插拔和分辨率、缩放、位置及方向变化。当前显示器拔出时会切到可用屏幕；没有可用屏幕时暂停画面和输入，直到有屏幕恢复。90°/270° 的非正方形竖屏会按旋转后的尺寸采集，绝对鼠标定位与画面对齐。180°、翻转和镜像屏幕暂未支持。已在 Omarchy / Hyprland 上用官方手机客户端实测 2560×1440（125%）与 1920×1080（133.33%）双屏切换及点击。
 
-niri 会话通过 `niri msg --json outputs` 枚举已启用的显示器。普通及 90°/180°/270° 旋转输出仅在 `NIRI_SOCKET` 存在时启用；镜像变换暂不支持。三屏切换、90° 竖屏画面与点击，以及手机向 Codex 输入中文已在 CachyOS + niri 实测。其他合成器继续拒绝旋转输出，保留原有文本输入路径。显示器布局变化后需重启服务。
+niri 会话在 `NIRI_SOCKET` 存在时直接通过 IPC 套接字查询已启用的显示器，并在每次建立桌面连接时与连接中检查显示器插拔、分辨率、缩放、位置及 0°/90°/180°/270° 旋转变化（当前显示器拔出时自动切到可用屏幕，没有可用屏幕时暂停画面与输入直到恢复）；镜像变换暂不支持。三屏切换、90° 竖屏画面与点击，以及手机向 Codex 输入中文已在 CachyOS + niri 实测。
 
 ## 尚未实现 / 不支持
 
@@ -180,6 +194,12 @@ cd uu-remote-linux-<版本>-x86_64-linux
 ```
 
 脚本把程序和插件装到 `~/.local`，写入用户级 systemd 服务（已有则保留），并检查 FFmpeg（需带 libx264，否则客户端会一直停在「正在传输画面」）。
+安装器会报告磁盘上的版本、默认用户服务中运行的版本（可识别时）和「本机」窗口的进程匹配状态。若提示服务仍在运行升级前的程序，
+请等远控会话结束后执行 `systemctl --user restart uuremote-native.service`。可随时用 `uuremote-server doctor --upgrade-status` 复查。
+在 Omarchy 上升级时，脚本会保留已有的主题图标链接。
+在 Omarchy 上安装或升级同时包含主机和控制端的 tarball 时，应用菜单默认只显示控制端。要打开主机窗口，
+可点控制端的「本机 → 打开主机窗口」，或运行 `uuremote-server show`。安装或升级时加 `--show-host-launcher` 可同时显示两个入口。
+仅含主机的包和其他桌面按原规则显示。
 缺 FFmpeg 时经 sudo 用 apt / pacman 安装；Fedora 需先启用 RPM Fusion，openSUSE 需 Packman 源，脚本只提示命令、不替你添加第三方源。
 服务启动时和每次有人连接桌面时都会检查 FFmpeg：不可用就记 error，并弹桌面通知（没有通知服务时打开主窗口，顶部红字提示安装方法，最多每 5 分钟一次）；装好后重新连接即可，不用重启服务。
 
@@ -191,6 +211,9 @@ cd uu-remote-linux-<版本>-x86_64-linux
 | X11 | glibc ≥ 2.35（Ubuntu 22.04、Debian 12 及更新） |
 | Hyprland / Sway / niri 等 wlroots | 同上，另需 `libwayland-client`、`libxkbcommon`（Wayland 桌面自带） |
 | GNOME / KDE Wayland | glibc ≥ 2.39（Ubuntu 24.04、Fedora 40、Debian 13 及更新），以及 libei ≥ 1.1、PipeWire |
+
+**老系统兼容包（glibc ≥ 2.28）**：深度/UOS V20、Debian 10 等 glibc 低于 2.35 的系统，请下载 `uu-remote-linux-<版本>-<x86_64|aarch64>-linux-glibc2.28.tar.gz`，
+解压后同样运行 `./install.sh`。它在 Debian 10 上构建，只含 X11 被控端（无 Wayland 插件和实验控制端），发版后约半小时附到 Release。
 
 **龙芯（LoongArch64）**：每次发版都会构建 `uu-remote-linux_<版本>_loong64.deb` 和 `uu-remote-linux-<版本>-loongarch64-linux.tar.gz`，
 用法和上面完全一样。产物按 glibc 2.38 链接，已在 Deepin 23.1 的 3A6000 上实测可用。
@@ -263,7 +286,7 @@ sudo apt install libwayland-dev libxkbcommon-dev wl-clipboard
 # 可选：GNOME/KDE portal 后端
 sudo apt install libglib2.0-dev libpipewire-0.3-dev libei-dev
 # 可选：inproc-av 的 VAAPI/DRI3 引擎编译所需（libva 本体运行时加载）
-sudo apt install libva-dev libgbm-dev libx11-xcb-dev libxcb-dri3-dev libxcb-damage0-dev
+sudo apt install libva-dev libgbm-dev libx11-xcb-dev libxcb-dri3-dev libxcb-damage0-dev libx264-dev
 # inproc-av 的进程内音频采集与 Opus 编码
 sudo apt install libpulse-dev libopus-dev
 ```
@@ -282,7 +305,9 @@ cargo build --release --features wayland,portal   # + GNOME/KDE Wayland
 ```
 
 控制端的 `viewer-ffmpeg` 只支持 **FFmpeg 6.x**（`pkg-config --modversion libavcodec` 为 60.x）；FFmpeg 7 及以上会在依赖 `ffmpeg-sys-next` 里报 `avfft.h file not found`（#63）。
-服务端可选的 `--features inproc-av` 是 X11 下的进程内硬件编码：不链接 FFmpeg 开发库，NVENC 运行时加载 NVIDIA 驱动库（`libcuda.so.1`、`libnvidia-encode.so.1`，需要支持 NVENC API 12.1 的驱动，530 及以上），VAAPI 运行时加载 `libva.so.2`/`libva-drm.so.2`。截屏与编码尺寸一致时 NVENC 直接读取 XShm 缓冲，省去一次主机到显存的拷贝；VAAPI 在同一特性下也进程内运行（DRI3 DMA-BUF 零拷贝，无 DRI3 时 XShm 上传，VPP 转 NV12 后送 VCN，支持 H.264/H.265）。CPU 编码或 `UU_CAPTURE=grab` 仍走外部 FFmpeg 进程；进程内硬件编码启动失败时先回退到对应的 FFmpeg 进程管线，再回退到 CPU。默认构建和预编译包都不需要该特性。
+服务端可选的 `--features inproc-av` 在 X11 下提供进程内编码：不链接 FFmpeg 开发库，NVENC 运行时加载 NVIDIA 驱动库（`libcuda.so.1`、`libnvidia-encode.so.1`，需要支持 NVENC API 12.1 的驱动，530 及以上），VAAPI 运行时加载 `libva.so.2`/`libva-drm.so.2`。截屏与编码尺寸一致时 NVENC 直接读取 XShm 缓冲，省去一次主机到显存的拷贝；VAAPI 在同一特性下也进程内运行（DRI3 DMA-BUF 零拷贝，无 DRI3 时 XShm 上传，VPP 转 NV12 后送 VCN，支持 H.264/H.265）。CPU H.264 编码（非 4:4:4，且未设置 `UU_CAPTURE=grab`）也使用进程内 libx264：编译需要 `libx264-dev`，运行时通过 dlopen 加载 libx264，初始化失败时回退到外部 FFmpeg 进程。其他 CPU 编码及 `UU_CAPTURE=grab` 仍走外部 FFmpeg 进程；进程内硬件编码启动失败时先回退到对应的 FFmpeg 进程管线，再回退到 CPU。默认构建和预编译包都不需要该特性。
+
+CPU H.264 默认 GOP 为 0.5 秒；`UU_VIDEO_GOP_SECONDS=2` 可选择 2 秒以减少关键帧开销，但可能延长丢包恢复等待。该变量覆盖所有编码路径，接受大于 0 且不超过 10 的有限秒数，非法值使用各路径默认值。
 
 GNOME/KDE Wayland 的进程内编码用 `cargo build --release --features wayland,portal,inproc-av` 配合 `set-encoder vaapi` 启用，目前仅支持 Portal + VAAPI。
 `UU_PORTAL_DMABUF=0` 禁用 DMA-BUF、改用进程内上传；`UU_VIDEO_PIPELINE=process` 恢复外部 FFmpeg 管线。
@@ -420,8 +445,8 @@ systemctl --user restart uuremote-native.service
 |---|---|
 | `UU_CONFIG` | 配置文件路径（默认 `~/.config/uuremote/config.json`） |
 | `UU_BASE_URL` | 云端 API 基础地址（默认 `https://api.nrd.nie.163.com`）；配置文件中对应 `base_url`，环境变量优先；已设置但无效（如缺少 `https://`）时报错；扫码登录成功后会把所用地址写入配置文件的 `base_url`，使不带该变量启动的被控端服务把凭据发往同一服务器。长期使用请只写配置文件的 `base_url`，不要在 systemd unit 里设置本变量：它会覆盖配置文件，若与登录时所用地址不同，凭据会被发往另一台服务器。请填写服务的最终地址。被控端和 Linux 控制端的签名 API 请求都不会跟随 HTTP 重定向。 |
-| `UU_CLIENT_VERSION` | 上报给网易云端的被控端版本号（`x-param-vn` 与 User-Agent），默认 `4.45.0.4318`；配置文件中对应 `client_version`，环境变量优先 |
-| `UU_VERSION_CODE` | 上报给网易云端的被控端版本代码（`x-param-vc`），默认 `4318`；配置文件中对应 `version_code`，环境变量优先 |
+| `UU_CLIENT_VERSION` | 上报给网易云端的客户端版本号（`x-param-vn` 与 User-Agent），被控端与控制端共用默认值 `4.50.0.6652`。配置文件中对应 `client_version`，也支持写入 `~/.config/uuremote/env.conf` 持久化，环境变量优先。若控制端提示「被控端版本过低 / 版本较低」或出现版本拒绝，可与 `UU_VERSION_CODE` 同步覆盖为最新公开版。 |
+| `UU_VERSION_CODE` | 上报给网易云端的客户端版本代码（`x-param-vc`），被控端与控制端共用默认值 `6652`。配置文件中对应 `version_code`，接受字符串或非负整数，也支持写入 `~/.config/uuremote/env.conf`，环境变量优先。覆盖版本时请使用同一发行版的版本号和版本代码。 |
 | `UU_DESKTOP_BACKEND` | `auto` / `x11` / `wayland` / `portal` / `kms`（实验性特性） / `none`（无头模式） |
 | `UU_DESKTOP_RESIZE=0` | X11 下控制端切换分辨率时不改桌面分辨率，只缩放编码画面 |
 | `UU_NVENC_RGB=0` / `=1` | NVENC 直接编码 BGRA（省 CPU）。显示器接在 NVIDIA 卡上时默认关闭（同卡合成时直吃反而更慢），`0` 强制关，`1` 强制开 |
@@ -455,13 +480,13 @@ systemctl --user restart uuremote-native.service
 
 开启后主机还会经 TCP/TLS 连接云端 TURN 中继（使用 `HTTPS_PROXY`/`ALL_PROXY` 里的无认证 `http://` 代理做 CONNECT，没有代理则直连），适用于 UDP 到不了 TURN 服务器、只有 TCP/代理能出网的主机；TURN 证书按 CA 链校验，云端下发的 TURN 地址是 IP 时容忍名称不匹配（媒体本身由 DTLS-SRTP 端到端加密）。默认（不开代理）只用 UDP 中继，行为不变。**这不创建任何新的网络出口**：登录、信令和媒体仍需各自有允许使用的网络路径。连接器只返回固定错误类别/HTTP 状态；不要为诊断开启会记录 URL/认证信息的依赖库 TRACE 日志。
 
-「远程结束后自动锁屏」「静音运行」等设置保存在 `~/.config/uuremote/host_settings.json`。同一文件里的 `video_encoder`（`auto`/`cpu`/`vaapi`/`nvenc`）和 `video_codec`（`auto`/`h264`/`h265`）用 `uuremote-server set-encoder`、`uuremote-server set-codec` 写入（非法参数退出码 2）。非 `auto` 的值优先于 `UU_VIDEO_ENCODER` / `UU_VIDEO_CODEC`；`auto` 或留空则落到环境变量，再落到 auto（有 NVIDIA 时 NVENC 优先，失败再 CPU；没有 NVIDIA 时就是 CPU，不探测；codec 仍是硬件优先 H.265、CPU 用 H.264）。探测在启动时后台进行，不挡住第一路出图。成功结果缓存到进程退出，但 NVIDIA 是否存在（`/proc/driver/nvidia/version` 或 `/dev/nvidia0`）与报告不一致时，下一次桌面连接会在后台再探测一次（`warm_auto_probe`），这一路仍用缓存的编码器，直到新结果写入。NVENC 失败只缓存 10 分钟，到期后的桌面连接同样在后台再探测一次，这一路仍用当前结果。`set-encoder` 和 `set-codec` 写完后若 `host.pid` 指向正在运行的本程序，都会发 `SIGUSR2`：编码器变化时进行中的桌面流立刻换编码器（不断开，沿用本会话已协商的 codec；新编码器起不来时按进程内 → FFmpeg 进程 → CPU 回退）。手改文件后可 `kill -USR2 $(cat ~/.config/uuremote/host.pid)`。`SIGUSR2` 不重新探测。codec 偏好仍在下次建立桌面连接时生效（运行中的 host 只记日志，不重开编码）。显式 `vaapi` 请求真彩时仍用 VAAPI、编码 4:2:0，并在 CaptureSettingSync 的 field 3 回报 4:2:0。所选编码器在本机不可用时，建流回退 CPU 并记 warning。VAAPI 进入 auto 要等 #33。
+「远程结束后自动锁屏」「静音运行」等设置保存在 `~/.config/uuremote/host_settings.json`。同一文件里的 `local_unlock`（Windows 控制端兜底解锁，见「锁屏与自动解锁」）用 `uuremote-server set-unlock on|off` 写入（非法参数退出码 2），默认关闭；每次桌面连接时读盘，下一条连接即生效，无需重启。同一文件里的 `video_encoder`（`auto`/`cpu`/`vaapi`/`nvenc`）和 `video_codec`（`auto`/`h264`/`h265`）用 `uuremote-server set-encoder`、`uuremote-server set-codec` 写入（非法参数退出码 2）。非 `auto` 的值优先于 `UU_VIDEO_ENCODER` / `UU_VIDEO_CODEC`；`auto` 或留空则落到环境变量，再落到 auto（有 NVIDIA 时 NVENC 优先，失败再 CPU；没有 NVIDIA 时就是 CPU，不探测；codec 仍是硬件优先 H.265、CPU 用 H.264）。探测在启动时后台进行，不挡住第一路出图。成功结果缓存到进程退出，但 NVIDIA 是否存在（`/proc/driver/nvidia/version` 或 `/dev/nvidia0`）与报告不一致时，下一次桌面连接会在后台再探测一次（`warm_auto_probe`），这一路仍用缓存的编码器，直到新结果写入。NVENC 失败只缓存 10 分钟，到期后的桌面连接同样在后台再探测一次，这一路仍用当前结果。`set-encoder` 和 `set-codec` 写完后若 `host.pid` 指向正在运行的本程序，都会发 `SIGUSR2`：编码器变化时进行中的桌面流立刻换编码器（不断开，沿用本会话已协商的 codec；新编码器起不来时按进程内 → FFmpeg 进程 → CPU 回退）。手改文件后可 `kill -USR2 $(cat ~/.config/uuremote/host.pid)`。`SIGUSR2` 不重新探测。codec 偏好仍在下次建立桌面连接时生效（运行中的 host 只记日志，不重开编码）。显式 `vaapi` 请求真彩时仍用 VAAPI、编码 4:2:0，并在 CaptureSettingSync 的 field 3 回报 4:2:0。所选编码器在本机不可用时，建流回退 CPU 并记 warning。VAAPI 进入 auto 要等 #33。
 
 上表的环境变量也可以统一写进 `~/.config/uuremote/env.conf`（与 `config.json` 同目录）：每行一条 `KEY=VALUE`，行首 `#` 为整行注释（值里可以含 `#`），只接受 `UU_` 开头的大写设置名（`UU_CONFIG` 除外——它会把配置文件指向别处，只认真实环境）；真实环境里已存在的变量优先（unit 里的 `Environment=` 仍是覆盖层），文件只在启动时读取，改完重启服务生效。账号凭据（`UU_TOKEN` / `UU_CSRF` / `UU_USER_ID` / `UU_SIGN_KEY` / `UU_SYSTEM_ID`）不允许写在这里，凭据仍归 `config.json` 或真实环境，非法行会记日志（只记行号和设置名，不记值）。适合把重装 systemd unit 后会丢的调优项（如 `UU_FT_BLOCK`、`UU_DESKTOP_BACKEND`）固定下来。
 
 自定义码率按客户端选择的 Mbps 生效，例如 1 Mbps 对应 1000 kbit/s 的编码上限。
 
-选择码率档（原画 / 超清 / 高清 / 自定义）时，外部 FFmpeg 的 CPU 编码以平均码率（ABR）为目标，避免 4K 低码率下关键帧发灰；「自动」档仍使用恒定质量（CRF）。
+CPU H.264 的外部 FFmpeg 和进程内 libx264 使用相同的平均码率（ABR）策略：目标为有效编码上限的 3/4，VBV 缓冲为该上限的 500–8000 kbit 范围值。「自动」和无限制自定义档以 8 Mbit/s 为上限，其他档按客户端选择；拥塞治理器可进一步降低该上限，并通过重启编码器应用。
 
 本地编码诊断 `desktop-video-probe [output.h264]` 可设置 `UU_PROBE_FPS`、`UU_PROBE_FRAMES`（默认 5）和 `UU_PROBE_QUALITY`（1–5）；设置 `UU_PROBE_INPUT=clip.y4m`（也支持 `.mp4`、`frames/%05d.png`）可绕过桌面采集，以相同的生产 FFmpeg 编码参数测量固定输入并打印分辨率和编码统计，`UU_PROBE_LOOP=1` 循环到指定帧数，输入无法打开或帧数不足时以非零状态退出（固定输入始终使用外部 FFmpeg 管线）。
 
@@ -469,6 +494,27 @@ systemctl --user restart uuremote-native.service
 
 如果你用 Claude Code、Codex、Cursor 等 AI 编程工具，让它先阅读 [AGENTS.md](AGENTS.md)。
 这份文档写给大模型看，里面有编译安装步骤、代码地图、协议要点和开发规范，读完就能接手编译安装或继续开发。
+
+### 主机会话命令
+
+将以下 `hooks` 段合并到 `~/.config/uuremote/host_settings.json`（权限 0600）。
+例如，在 Omarchy 上用 `notify-send` 提示远控开始和结束：
+
+```json
+{
+  "hooks": {
+    "session_begin": ["notify-send 'UU 远程' '远程桌面已连接'"],
+    "session_end": ["notify-send 'UU 远程' '远程桌面已断开'"],
+    "lock": []
+  }
+}
+```
+
+- 第一条桌面会话连接时执行 `session_begin`，最后一条结束时在后台执行 `session_end`。文件传输、终端和端口映射只在转为桌面控制后参与计数。首帧等待上一次清理完成，再给本次开始命令最多 5 秒。
+- `lock` 非空时替代远程「锁屏」和结束后自动锁屏的 `loginctl lock-session`。自动锁屏先于结束命令执行。
+- 命令以运行主机的本机用户身份，按顺序交给 `sh -c`。每条命令最多 3 秒，整个结束或锁屏列表各自最多 10 秒。命令失败或超时只记录索引、退出状态和耗时，标准输出和标准错误均丢弃。时间预算内继续执行后续命令。
+- `UU_SESSION_TYPE` 为 `account`、`assist` 或 `unknown`。若已登录主机最近处理过协助请求，但信令里的标识不能与该请求对应，则为 `unknown`。开始、结束及自动锁屏使用这段桌面活动中第一个会话的类型。远程手动锁屏使用发起请求的会话类型。
+- 下一段桌面活动开始时载入开始、结束和自动锁屏命令，手动锁屏在执行时读盘。命令创建的虚拟输出能否被选中取决于捕获后端。
 
 ## 工作原理
 
@@ -492,6 +538,7 @@ flowchart LR
 - 已登录的图形主机默认会将当前壁纸图片上传到 UU 的文件服务，供设备卡片显示背景；可用 `UU_WALLPAPER_UPLOAD=0` 关闭上传。
 - 日志不记录键盘输入、终端内容、剪贴板内容、文件内容、密码和令牌。
 - 自动解锁的密码保存在**控制端**（官方客户端）里，被控端只拿来做一次 PAM 校验，不落盘、不写日志。
+- 主机侧兜底解锁（`uuremote-server set-unlock on`）不做密码校验，直接 `loginctl unlock-session`：信任模型是「已登录同一 UU 账号的设备」，与登录后终端工具可执行任意命令的权限同级。默认关闭，开启即代表你接受同账号设备可无密码解锁屏幕；被锁在门外的正规解法仍是用安卓 / Mac / iPhone 的「自动解锁被控端」输密码。兜底只服务从不发解锁请求的 Windows 控制端：一次连接只要发过解锁请求（哪怕密码被拒），这条连接内就不再兜底，不会拿它绕过密码校验。
 - 能连上这台机器的，只有登录了同一个 UU 账号的设备。请保管好你的 UU 账号。
 
 ## 许可证
@@ -525,6 +572,9 @@ HEVC 的访问单元按 RFC 7798 的图片边界切分，不依赖 AUD：`hevc_v
 「正在传输画面」，而主机侧只有约 12 kbit/s。`UU_VIDEO_CODEC=h265` 可显式选中 H.265，便于对照排查。
 
 ### VAAPI 硬件编码
+
+Hyprland 原生采集可选启用 **DMA-BUF → 进程内 VAAPI**，并根据画面变化调整编码帧率；静止时低频保活。需构建 `wayland,inproc-av`，设置 `UU_WAYLAND_DMABUF=1 UU_WAYLAND_VAAPI_INPROC=1` 并选择 `vaapi`。它复用现有 VAAPI 引擎，支持范围、回退和验证方式见 [原生 Wayland VAAPI](docs/wayland-vaapi.md)。
+
 
 `UU_VIDEO_ENCODER=vaapi` 或 `set-encoder vaapi` 显式选择 Intel/AMD H.264 VAAPI。
 `UU_VAAPI_DEVICE` 默认 `/dev/dri/renderD128`，运行用户需要 render 节点权限。
@@ -611,8 +661,15 @@ xfce4-session xfce4-panel xfdesktop xfwm4 gnome-terminal`。
 
 [SDL 控制端视频调度说明](docs/viewer-video-scheduling.md)。
 
+控制端按官方客户端的 30 毫秒周期发送输入心跳，避免 Mac 被控端在长按或拖动时
+因 200 毫秒输入保活超时而释放按键；详见[输入心跳说明](docs/viewer-input-heartbeat.md)。
+
+控制端为 UDP 媒体套接字申请 4 MiB 接收缓冲（受系统上限限制），减少大关键帧突发时的内核丢包；视频丢包等待窗口也与 WebRTC 补包周期配合，避免 Mac 首个关键帧的 SPS/PPS 在补包前被清空。补包释放的多帧缓存同时限制帧数和字节数。正常按序视频立即处理，真实丢包时最多等待约 250 毫秒再跳过。`UU_VIEWER_DIAGNOSTICS=1` 可在直接运行 `connect` 时记录各阶段的视频类型计数和丢帧原因，不记录画面内容，详见上面的调度说明。
+同账号连接 Mac 时，如果 FFmpeg 明确报告缺少初始化参数，控制握手和视频收包已正常但 8 秒仍未产生画面，会自动重建连接，最多重试 3 次。已显示过画面的会话、普通首帧等待和远程协助不触发此恢复。
+
 `uuremote-viewer` 是 Linux 上的**控制端**：用你的 UU 账号连接并控制其他设备（官方 Windows / Mac 被控端，或本项目的 Linux 主机），
 也可以凭对方的设备 ID 和验证码发起远程协助。它是实验性功能，与主机 `uuremote-server` 相互独立，默认主机构建和行为不变。
+连接官方 Linux 被控端的桌面时，控制端使用与 Windows 被控端相同的键码格式。
 
 **获取**：Release 包从本版本起附带 `uuremote-viewer`（x86_64）。运行时需要 GTK3、SDL2（Ubuntu/Debian：`libsdl2-2.0-0`）和
 `ffmpeg` 命令；SDL 桌面窗口直接同步文本剪贴板（Wayland/X11），无需额外剪贴板工具；终端功能需要本机终端程序（可用 `TERMINAL` 指定）。
@@ -632,6 +689,10 @@ GNOME 与官方 Mac 被控端的双向剪贴板尚未验证通过；此修改不
 - `uuremote-viewer login`：扫码登录（复用同目录下 `uuremote-server` 的登录窗口；`--no-gui` 为终端二维码）。控制端与主机共用
   `~/.config/uuremote/config.json`（可用 `UU_CONFIG` 另指定），因此**不能用同一身份连接本机上的主机**；控制其他设备不受影响。
 - `uuremote-viewer ui`：启动窗口，列出账号下的设备，可进入桌面、只看模式、文件传输、终端、端口映射、重启/关机、远程协助。
+  「全部设备」和「远程协助」中的本机卡片可打开正在运行的主机窗口。被控服务停用时，点「前往设置」可在「安全」里主动启用。
+  「设置 → 安全」也可打开主机窗口，在那里管理是否允许协助、验证方式和验证码。设置中的键盘页列出 SDL 远控窗口的现有快捷键。
+- 「设置 → 网络」默认直连，也可选择使用代理环境变量。此选项保存在配置文件旁的 `viewer-proxy`，应用于控制端的新连接和扫码登录。
+  控制端的命令行与启动窗口都会在启动时读取同一目录的 `env.conf`。实际环境或 `env.conf` 中的 `UU_USE_PROXY` 优先，设置页此时只显示生效的选项。
 - 命令行：`connect DEVICE false - echo legacy [--view-only]`（桌面）、`files DEVICE ls|get|put …`、`terminal DEVICE [SESSION]`、
   `terminal-ui DEVICE NAME`、`portmap DEVICE LOCAL_PORT HOST PORT`（只监听 127.0.0.1）、`power DEVICE reboot|shutdown`、`unbind DEVICE`（从账号删除设备，启动窗口「更多工具」里也有）、
   `assist CONNECT_ID`（验证码从 stdin 读取一行，不能作为参数传入）。`uuremote-viewer --help` 查看全部参数。
@@ -657,7 +718,7 @@ GNOME 与官方 Mac 被控端的双向剪贴板尚未验证通过；此修改不
 - 桌面同时提供 H.264 / H.265，由主机协商选择；`UU_VIEWER_CODEC=h264` 将 SDP 和解码能力限制为 H.264。
   默认请求 4:2:0；`UU_VIEWER_CHROMA=444` 在 CONTROL 打开后请求真彩（4:4:4）。主机可能回落到 4:2:0，
   以 CaptureSettingSync 回报为准。两种色度均由 FFmpeg 转为 RGB24 显示。
-- 按被控端原始分辨率解码，窗口缩放使用线性过滤；被控端分辨率变化时自动重启解码器。`UU_VIEWER_SIZE=WxH` 可改为固定的留黑边画布。
+- 按被控端原始分辨率解码，窗口缩放使用线性过滤；分辨率变化时按每帧实际尺寸读取，保留解码器的视频参数和参考帧，避免停在首帧。`UU_VIEWER_SIZE=WxH` 可改为固定的留黑边画布。
 - 如果远控时触摸板自然滚动与本机方向相反，在远控窗口启用 **控制中心 → 外设 → 跟随本机自然滚动**。
   普通鼠标滚轮方向保持不变；触摸板的纵向、横向及精细自然滚动立即生效。选择记在 `~/.config/uuremote/viewer.json` 的 `follow_natural_scroll` 中（默认 `false`），下次连接自动沿用。
 

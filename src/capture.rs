@@ -82,12 +82,16 @@ pub struct ScreenCapture {
 impl ScreenCapture {
     pub fn open_portal(cancelled: &std::sync::atomic::AtomicBool) -> Result<Self, crate::portal::PortalError> {
         let session = std::sync::Arc::new(crate::portal::PortalSession::open_cancellable(cancelled)?);
-        crate::portal::register(&session);
         let (width, height) = session.size();
         Ok(Self { backend: crate::desktop_backend::DesktopBackend::Portal, init_error: None,
             display: "wayland:portal".into(), width, height,
             portal: Some(session), kms: None, buffer: Mutex::new(Vec::new()) })
     }
+    pub fn from_wayland_live((width, height): (u32, u32)) -> Self {
+        Self { backend: crate::desktop_backend::DesktopBackend::Wayland, init_error: None, portal: None, kms: None,
+            display: "wayland:native".into(), width, height, buffer: Mutex::new(Vec::new()) }
+    }
+
     pub fn new() -> Result<Self, String> {
         let backend=crate::desktop_backend::detect()?;
         if backend == crate::desktop_backend::DesktopBackend::Kms {
@@ -97,12 +101,13 @@ impl ScreenCapture {
                 buffer:Mutex::new(Vec::new()),kms:Some(kms) });
         }
         if backend == crate::desktop_backend::DesktopBackend::Portal {
-            return Self::open_portal(&std::sync::atomic::AtomicBool::new(false)).map_err(|error| error.to_string());
+            let screen = Self::open_portal(&std::sync::atomic::AtomicBool::new(false)).map_err(|error| error.to_string())?;
+            if let Some(session) = &screen.portal { crate::portal::register(session); }
+            return Ok(screen);
         }
         if backend == crate::desktop_backend::DesktopBackend::Wayland {
             let (width,height)=crate::wayland::init()?;
-            return Ok(Self { backend, init_error:None, portal:None, kms:None, display:"wayland:native".into(), width,height,
-                buffer:Mutex::new(Vec::new()) });
+            return Ok(Self::from_wayland_live((width,height)));
         }
         let ret = unsafe { x11_init(std::ptr::null()) };
         if ret != 0 {

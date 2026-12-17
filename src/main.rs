@@ -17,10 +17,12 @@ mod wayland;
 mod auth;
 mod assist;
 mod config;
+mod host_show;
 mod env_conf;
 mod i18n;
 mod login;
 mod login_ui;
+mod session_hooks;
 mod session_lock;
 mod capture;
 mod kms;
@@ -86,10 +88,11 @@ fn superseded_peer_ids(sessions: &HashMap<String, WebRtcSession>, ice: &str, des
 
 /// A peer whose transport is already broken can leave `PeerConnection::close`
 /// waiting indefinitely; signaling must keep flowing without it.
-async fn close_peer(pc: &::webrtc::peer_connection::RTCPeerConnection) {
-    if tokio::time::timeout(std::time::Duration::from_secs(5), pc.close()).await.is_err() {
+async fn close_peer(peer: &WebRtcSession) {
+    if tokio::time::timeout(std::time::Duration::from_secs(5), peer.pc.close()).await.is_err() {
         log::warn!("Peer connection close timed out; continuing");
     }
+    peer.wait_for_desktop_end().await;
 }
 fn released_peer_ids<T>(sessions: &HashMap<String, T>, ice: Option<&serde_json::Value>) -> Vec<String> {
     let ice = ice.map(|id| id.as_str().map(str::to_owned).unwrap_or_else(|| id.to_string()));
@@ -163,11 +166,18 @@ fn set_video_pref() -> Result<(), Box<dyn std::error::Error>> {
     let codec = match selection.codec_pref { video_select::CodecPref::Auto => "auto", video_select::CodecPref::H264 => "h264", video_select::CodecPref::H265 => "h265" };
     println!("encoder={:?} source={} codec_pref={codec} source={}", selection.encoder, video_select::encoder_source_label(selection.encoder_source), video_select::source_label(selection.codec_source));
     // Both subcommands wake the host. Encoder changes restart live desktop streams; codec changes are logged only.
-    match notify_host(libc::SIGUSR2) {
-        Ok(()) => println!("notified the running host"),
-        Err(_) => println!(
+    let notified = std::env::current_exe().is_ok_and(|exe| {
+        matches!(
+            host_show::signal(&exe, host_show::BinaryMatch::Exact, nix::sys::signal::Signal::SIGUSR2),
+            Ok(host_show::Outcome::Sent)
+        )
+    });
+    if notified {
+        println!("notified the running host");
+    } else {
+        println!(
             "host not running, or the running host is not this binary: takes effect the next time a desktop connection starts, or after restarting the service"
-        ),
+        );
     }
     if which == "set-codec" {
         println!("takes effect the next time a desktop connection starts");
@@ -175,34 +185,20 @@ fn set_video_pref() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Signal the host recorded in host.pid only when `/proc/<pid>/exe` is exactly
-/// `canonicalize(current_exe())`. A filename match is not enough: an older host
-/// has no SIGUSR2 handler, and the default action terminates the process.
-/// A replaced binary reads back as `… (deleted)` and does not match.
-fn notify_host(signal: i32) -> Result<(), ()> {
-    let pid = std::fs::read_to_string(host_pid_path())
-        .ok()
-        .and_then(|s| s.trim().parse::<i32>().ok())
-        .filter(|p| *p > 1)
-        .ok_or(())?;
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).map_err(|_| ())?;
-    let own = std::fs::canonicalize(std::env::current_exe().map_err(|_| ())?).map_err(|_| ())?;
-    if !same_host_binary(&exe, &own) {
-        return Err(());
+/// `uuremote-server set-unlock on|off`: host-side fallback unlock for viewers without auto
+/// unlock (official Windows client). No SIGUSR2: the fallback re-reads host_settings on every
+/// desktop connection, so the next connection already sees the new value.
+fn set_unlock() -> Result<(), Box<dyn std::error::Error>> {
+    let on = std::env::args().nth(2).unwrap_or_default().trim().eq_ignore_ascii_case("on");
+    if let Err(e) = system_actions::merge_save(|settings| settings.local_unlock = on) {
+        eprintln!("set-unlock: {e}");
+        std::process::exit(1);
     }
-    if unsafe { libc::kill(pid, signal) } == 0 {
-        Ok(())
-    } else {
-        Err(())
-    }
+    println!("local_unlock={on}, takes effect the next time a desktop connection starts");
+    Ok(())
 }
 
-/// `/proc/<pid>/exe` must equal the canonical path of this binary. A trailing ` (deleted)` does not match.
-fn same_host_binary(proc_exe: &std::path::Path, own: &std::path::Path) -> bool {
-    proc_exe == own
-}
-
-/// Explicit command words for set-encoder / set-codec. Empty and whitespace are illegal.
+/// Explicit command words for set-encoder / set-codec / set-unlock. Empty and whitespace are illegal.
 pub(crate) fn cli_pref_ok(which: &str, value: &str) -> bool {
     let value = value.trim();
     if value.is_empty() { return false; }
@@ -210,24 +206,34 @@ pub(crate) fn cli_pref_ok(which: &str, value: &str) -> bool {
     match which {
         "set-encoder" => matches!(value.as_str(), "auto" | "cpu" | "vaapi" | "nvenc"),
         "set-codec" => matches!(value.as_str(), "auto" | "h264" | "h265" | "hevc"),
+        "set-unlock" => matches!(value.as_str(), "on" | "off"),
         _ => false,
     }
 }
 
-const SUBCOMMANDS: [&str; 20] = ["privacy-guard", "privacy-wallpaper", "privacy-screen-probe", "doctor", "show", "assist", "set-encoder", "set-codec", "desktop-input-probe", "virtual-audio-probe", "login", "unlock-check", "desktop-probe", "desktop-video-probe", "desktop-audio-probe", "wayland-capture",
+const SUBCOMMANDS: [&str; 21] = ["privacy-guard", "privacy-wallpaper", "privacy-screen-probe", "doctor", "show", "assist", "set-encoder", "set-codec", "set-unlock", "desktop-input-probe", "virtual-audio-probe", "login", "unlock-check", "desktop-probe", "desktop-video-probe", "desktop-audio-probe", "wayland-capture",
     "wayland-input-probe", "wayland-text-probe", "clipboard-acceptance", "portal-acceptance"];
 
-/// Unknown arguments and illegal set-encoder / set-codec values exit 2 (never start a second host).
+/// Unknown arguments and illegal set-* values exit 2 (never start a second host).
 /// help / -h / --help exit 0 so main prints usage instead of starting the host.
 pub(crate) fn reject_cli(arg: Option<&str>, argc: usize, value_ok: bool) -> Option<i32> {
     if matches!(arg, Some("help" | "-h" | "--help")) { return Some(0); }
     if arg.is_some_and(|a| !SUBCOMMANDS.contains(&a)) { return Some(2); }
-    if matches!(arg, Some("set-encoder" | "set-codec")) && (argc != 3 || !value_ok) { return Some(2); }
+    if matches!(arg, Some("set-encoder" | "set-codec" | "set-unlock")) && (argc != 3 || !value_ok) { return Some(2); }
+    if arg == Some("doctor") && argc != 2 && (argc != 3 || !value_ok) { return Some(2); }
     None
 }
 
 #[cfg(test)]
 mod cli_exit_tests {
+    #[test]
+    fn doctor_accepts_only_the_upgrade_status_option() {
+        assert_eq!(super::reject_cli(Some("doctor"), 2, false), None);
+        assert_eq!(super::reject_cli(Some("doctor"), 3, true), None);
+        assert_eq!(super::reject_cli(Some("doctor"), 3, false), Some(2));
+        assert_eq!(super::reject_cli(Some("doctor"), 4, true), Some(2));
+    }
+
     #[test]
     fn unknown_and_illegal_subcommand_exit_2() {
         assert_eq!(super::reject_cli(Some("not-a-command"), 2, true), Some(2));
@@ -247,6 +253,11 @@ mod cli_exit_tests {
         assert!(!super::cli_pref_ok("set-encoder", "bogus"));
         assert!(super::cli_pref_ok("set-encoder", " NVENC "));
         assert!(super::cli_pref_ok("set-codec", "hevc"));
+        assert_eq!(super::reject_cli(Some("set-unlock"), 3, super::cli_pref_ok("set-unlock", "ON")), None);
+        assert_eq!(super::reject_cli(Some("set-unlock"), 2, true), Some(2));
+        assert_eq!(super::reject_cli(Some("set-unlock"), 3, super::cli_pref_ok("set-unlock", "yes")), Some(2));
+        assert!(super::cli_pref_ok("set-unlock", " off "));
+        assert!(!super::cli_pref_ok("set-unlock", "1"));
         assert_eq!(super::reject_cli(Some("set-encoder"), 3, super::cli_pref_ok("set-encoder", "")), Some(2));
         assert_eq!(super::reject_cli(Some("set-codec"), 3, super::cli_pref_ok("set-codec", "  ")), Some(2));
     }
@@ -262,25 +273,11 @@ mod cli_exit_tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::env::set_var("UU_CONFIG", dir.join("config.json"));
             assert!(super::install_host_signals(None));
-            let pid = std::fs::read_to_string(super::host_pid_path()).unwrap();
+            let pid = std::fs::read_to_string(super::host_show::pid_path()).unwrap();
             assert_eq!(pid.trim(), std::process::id().to_string());
             std::env::remove_var("UU_CONFIG");
             let _ = std::fs::remove_dir_all(&dir);
         });
-    }
-
-    #[test]
-    fn sigusr2_requires_the_same_canonical_binary() {
-        let own = std::path::Path::new("/home/user/.local/bin/uuremote-server");
-        assert!(super::same_host_binary(own, own));
-        assert!(!super::same_host_binary(
-            std::path::Path::new("/tmp/unpack/uuremote-server"),
-            own
-        ));
-        assert!(!super::same_host_binary(
-            std::path::Path::new("/home/user/.local/bin/uuremote-server (deleted)"),
-            own
-        ));
     }
 }
 /// SIGUSR1 (`uuremote-server show`) opens the host window.
@@ -321,12 +318,11 @@ fn present_on_usr1(ui: std::sync::Arc<assist::LocalUi>) {
     let _ = install_host_signals(Some(ui));
 }
 
-fn host_pid_path() -> std::path::PathBuf { config::path().with_file_name("host.pid") }
 /// Lets `uuremote-server show` find this host service to open its window (SIGUSR1).
 fn write_host_pid() {
     use std::os::unix::fs::OpenOptionsExt;
     use std::io::Write;
-    let path = host_pid_path();
+    let path = host_show::pid_path();
     if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
     if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path) {
         let _ = write!(f, "{}", std::process::id());
@@ -364,32 +360,37 @@ mod show_unit_tests {
 /// `uuremote-server show` (desktop launcher): open the running host's window, or start the host in the
 /// foreground with its window when none runs (e.g. no systemd unit installed yet).
 fn show_running_host() -> Result<(), Box<dyn std::error::Error>> {
-    let running = std::fs::read_to_string(host_pid_path()).ok().and_then(|s| s.trim().parse::<i32>().ok()).filter(|p| *p > 1)
-        .filter(|pid| {
-            let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
-            let own = std::env::current_exe().ok();
-            exe.is_some() && exe.as_ref().and_then(|p| p.file_name()) == own.as_ref().and_then(|p| p.file_name())
-        });
-    if let Some(pid) = running {
-        if unsafe { libc::kill(pid, libc::SIGUSR1) } == 0 { return Ok(()); }
+    let exe = std::env::current_exe()?;
+    let present = || {
+        matches!(
+            host_show::try_open(&exe, host_show::BinaryMatch::Name),
+            Ok(host_show::Outcome::Sent)
+        )
+    };
+    if present() {
+        return Ok(());
     }
+
     // Stopped from the tray but installed as a user service: start the service (not a second,
     // unmanaged host), wait for it to publish its pid, then ask it to show the window.
     let unit = std::env::var("UU_SERVICE_UNIT").unwrap_or_else(|_| "uuremote-native.service".into());
     let installed = std::process::Command::new("systemctl").args(["--user", "cat", &unit])
         .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+    let pid_path = host_show::pid_path();
     if installed && std::process::Command::new("systemctl").args(["--user", "start", &unit]).status().is_ok_and(|s| s.success()) {
-        let before = std::fs::metadata(host_pid_path()).and_then(|m| m.modified()).ok();
+        let before = std::fs::metadata(&pid_path).and_then(|m| m.modified()).ok();
         for attempt in 0..60 {
             // `systemctl start` also returns 0 when the unit is skipped by a Condition or keeps
             // crashing under Restart=; report that instead of waiting 30 s for a pid (#62).
             if let Some(reason) = unit_not_running(&unit, attempt >= 2) { return Err(reason.into()); }
             std::thread::sleep(std::time::Duration::from_millis(500));
-            let fresh = std::fs::metadata(host_pid_path()).and_then(|m| m.modified()).ok().is_some_and(|t| Some(t) != before);
-            let pid = std::fs::read_to_string(host_pid_path()).ok().and_then(|s| s.trim().parse::<i32>().ok());
-            if let (true, Some(pid)) = (fresh, pid) {
-                std::thread::sleep(std::time::Duration::from_millis(500)); // signal handler installed right after the pid
-                if unsafe { libc::kill(pid, libc::SIGUSR1) } == 0 { return Ok(()); }
+            let fresh = std::fs::metadata(&pid_path).and_then(|m| m.modified()).ok().is_some_and(|t| Some(t) != before);
+            if fresh {
+                // The process can publish its PID before the assist window is attached.
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                if present() {
+                    return Ok(());
+                }
             }
         }
         return Err(format!("{unit} is running but did not open its window within 30 s; check `journalctl --user -u {unit}`").into());
@@ -400,7 +401,7 @@ fn show_running_host() -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let env_problems = env_conf::load();
+    let env_problems = env_conf::load(true);
     // Not signed in, with a desktop: one window offers remote assistance (guest identity) and the QR
     // login together; signing in restarts the host in account mode (assistance continues there).
     let unified = std::env::args().nth(1).is_none() && display_present()
@@ -419,11 +420,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // An unknown argument must never fall through to starting a second full host server.
     let arg1 = std::env::args().nth(1);
     let value_ok = match arg1.as_deref() {
-        Some(which @ ("set-encoder" | "set-codec")) => cli_pref_ok(which, &std::env::args().nth(2).unwrap_or_default()),
+        Some(which @ ("set-encoder" | "set-codec" | "set-unlock")) => cli_pref_ok(which, &std::env::args().nth(2).unwrap_or_default()),
+        Some("doctor") => std::env::args().nth(2).as_deref() == Some("--upgrade-status"),
         _ => true,
     };
     if let Some(code) = reject_cli(arg1.as_deref(), std::env::args().len(), value_ok) {
-        let usage = format!("usage: uuremote-server [{}]\n  (no argument: run the host)", SUBCOMMANDS.join(" | "));
+        let usage = format!("usage: uuremote-server [{}]\n  (no argument: run the host)\n  doctor [--upgrade-status]", SUBCOMMANDS.join(" | "));
         if code == 0 { println!("{usage}"); return Ok(()); }
         eprintln!("unknown argument\n{usage}");
         std::process::exit(code);
@@ -431,6 +433,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if std::env::args().nth(1).as_deref() == Some("show") { return show_running_host(); }
     if matches!(std::env::args().nth(1).as_deref(), Some("set-encoder") | Some("set-codec")) { return set_video_pref(); }
+    if std::env::args().nth(1).as_deref() == Some("set-unlock") { return set_unlock(); }
     if assist_enabled && !unified {
         if std::env::args().len() > 2 { return Err("assist accepts no additional arguments; configure it with a private UU_CONFIG".into()); }
         assist::configure()?;
@@ -590,6 +593,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("doctor") {
         // Report tool: end quietly like other CLI tools when piped into `head` (#16).
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL); }
+        if std::env::args().nth(2).is_some() {
+            doctor::upgrade_status().await;
+            return Ok(());
+        }
         return doctor::run().await.map_err(|e| e.into());
     }
     if std::env::args().nth(1).as_deref() == Some("wayland-capture") {
@@ -688,7 +695,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     input.release_held(); // recover stale input before accepting any peer
     let _pointer_worker = input.start_pointer_worker();
     let (shutdown_tx, mut shutdown) = tokio::sync::watch::channel(false);
-    let shutdown_input = input.clone();
     let signal_tx = shutdown_tx.clone();
     tokio::spawn(async move {
         #[cfg(target_os="linux")]
@@ -698,7 +704,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         #[cfg(not(target_os="linux"))]
         let _ = tokio::signal::ctrl_c().await;
-        if !assist_enabled { privacy_screen::shutdown(); shutdown_input.shutdown(); microphone::shutdown().await; virtual_audio::disable(); terminal::shutdown_all(); std::process::exit(0); }
         let _ = signal_tx.send(true);
     });
     let mut assist = if assist_enabled { Some(assist::Assist::start(&mut shutdown, unified).await?) } else { None };
@@ -728,7 +733,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(task) = command_task { task.abort(); }
     // One exit path for commands, signals, transport failures and UI failures.
     if let Some(session) = assist.as_mut() { session.allowed = false; }
-    for (_, old) in webrtc_sessions.lock().await.drain() { close_peer(&old.pc).await; }
+    let closing: Vec<_> = webrtc_sessions.lock().await.drain().map(|(_, peer)| peer).collect();
+    for peer in &closing { close_peer(peer).await; }
+    webrtc::wait_for_desktop_trackers().await;
+    system_actions::wait_for_session_hooks().await;
     privacy_screen::shutdown(); microphone::shutdown().await; virtual_audio::disable(); input.shutdown(); terminal::shutdown_all();
     // Switching identity (signed in / out) restarts at once and the new identity republishes the same
     // device share: logout already withdrew it, and after a QR login the cloud moved it to the account
@@ -841,6 +849,7 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
 
         log::info!("Acquired room signaling credentials");
 
+        let mut session_kinds = session_hooks::SessionKinds::default();
         let (tx_event, mut rx_event) = mpsc::channel::<SignalingEvent>(64);
         let tx_timer = tx_event.clone();
         let connected = tokio::select! {
@@ -919,7 +928,7 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                         ::webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Closed |
                         ::webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Failed)).map(|(id, _)| id.clone()).collect();
                     let mut desktop_ended = false;
-                    for id in ended { if let Some(s) = sessions.remove(&id) { desktop_ended |= s.role.is_desktop(); close_peer(&s.pc).await; } }
+                    for id in ended { if let Some(s) = sessions.remove(&id) { desktop_ended |= s.role.is_desktop(); close_peer(&s).await; } }
                     if desktop_ended && !sessions.values().any(|s| s.role.is_desktop()) { if let Some(s) = assist.as_mut() { s.session_ended()?; } }
                     // The controller left: stop sharing now; reconnecting reopens silently with the saved consent.
                     if !sessions.values().any(|s| s.role.is_desktop()) { if let Some(portal) = &portal_desktop { portal.end_idle(); } }
@@ -967,8 +976,10 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                     }
                     if val.get("type").and_then(serde_json::Value::as_str) == Some("remote_control") {
                         if let Some(s) = assist.as_mut() {
-                            if let Err(error) = s.challenge(val.get("data").unwrap_or(&serde_json::Value::Null)).await {
-                                log::warn!("Assist challenge failed: {error}");
+                            match s.challenge(val.get("data").unwrap_or(&serde_json::Value::Null)).await {
+                                Ok(Some(id)) => session_kinds.approved_assist(id),
+                                Ok(None) => {}
+                                Err(error) => log::warn!("Assist challenge failed: {error}"),
                             }
                             if s.renewed { break; }
                         }
@@ -1009,7 +1020,7 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                         ::webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Closed |
                         ::webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Failed)).map(|(k, _)| k.clone()).collect();
                     let mut desktop_ended = false;
-                    for k in ended { if let Some(old) = sessions.remove(&k) { desktop_ended |= old.role.is_desktop(); close_peer(&old.pc).await; } }
+                    for k in ended { if let Some(old) = sessions.remove(&k) { desktop_ended |= old.role.is_desktop(); close_peer(&old).await; } }
                     if desktop_ended && !sessions.values().any(|s| s.role.is_desktop()) { if let Some(s) = assist.as_mut() { s.session_ended()?; } }
                     if let Some(s) = assist.as_mut() { s.tick()?; }
 
@@ -1024,10 +1035,13 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                         if desktop { video::warm_auto_probe(); video::check_ffmpeg_usable(); }
                         // Replace only this ICE id or a previous desktop, never tool peers.
                         for id in superseded_peer_ids(&sessions, &ice, desktop) {
-                            if let Some(old) = sessions.remove(&id) { close_peer(&old.pc).await; }
+                            if let Some(old) = sessions.remove(&id) { close_peer(&old).await; }
                         }
                         // A tool peer promoted by capture_desktop stops its desktop but keeps its tools.
-                        if desktop { for old in sessions.values() { old.demote(); } }
+                        if desktop {
+                            for old in sessions.values() { old.demote(); }
+                            input.release_desktop();
+                        }
                         if desktop && desktop_backend::headless() {
                             log::info!("Desktop connection ignored: headless mode (terminal, file transfer and port mapping remain available)");
                             continue;
@@ -1036,7 +1050,7 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                             // Compare with this capture, not the engine: a live stream may already have refreshed it.
                             && tokio::task::spawn_blocking(crate::capture::x11_size).await.ok().flatten().is_some_and(|size| size!=(capture.width,capture.height));
                         if resized { log::info!("Desktop geometry changed since startup; reinitializing capture"); }
-                        let session_capture=if desktop && portal_desktop.is_none() && (capture.init_error.is_some() || resized) {
+                        let session_capture=if desktop && portal_desktop.is_none() && (capture.init_error.is_some() || resized || wayland::live_outputs()) {
                             match tokio::task::spawn_blocking(ScreenCapture::new).await {
                                 Ok(Ok(screen))=>{ capture=Arc::new(screen);capture.clone() },
                                 Ok(Err(error))=>{ log::warn!("Desktop connection unavailable: {error}"); continue; },
@@ -1047,8 +1061,12 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                         // current desktop's authorized Portal input session.
                         if desktop && portal_desktop.is_none() { input.bind_portal(session_capture.portal.clone()); }
                         if desktop { if let Some(portal) = &portal_desktop { portal.begin(); } }
+                        let session_kind = session_kinds.classify(
+                            assist.as_ref().is_some_and(|s| !s.is_account()),
+                            soac.app_control_id.as_ref().and_then(serde_json::Value::as_str),
+                        );
                         match WebRtcSession::new(session_capture, input.clone(), signaling_client.clone(), desktop, transport,
-                            if desktop { portal_desktop.clone() } else { None }, controller).await {
+                            if desktop { portal_desktop.clone() } else { None }, controller, session_kind).await {
                             Ok(sess) => {
                                 if desktop { crate::privacy_screen::set_viewer_controller(controller); }
                                 if !desktop {
@@ -1077,7 +1095,7 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                                 }
                                 Err(_) => {
                                     log::error!("Failed to handle offer (details omitted)");
-                                    if let Some(session) = sessions.remove(&ice) { close_peer(&session.pc).await; }
+                                    if let Some(session) = sessions.remove(&ice) { close_peer(&session).await; }
                                 }
                             }},
                             Err(_) => log::error!("Create peer failed (details omitted)"),
@@ -1100,7 +1118,7 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                     for k in targets {
                         if let Some(old) = sessions.remove(&k) {
                             desktop_ended |= old.role.is_desktop();
-                            close_peer(&old.pc).await;
+                            close_peer(&old).await;
                         }
                     }
                     if desktop_ended && !sessions.values().any(|s| s.role.is_desktop()) { if let Some(s) = assist.as_mut() { s.session_ended()?; } }
@@ -1123,25 +1141,44 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
                     let resized = current.init_error.is_none() && current.backend == desktop_backend::DesktopBackend::X11
                         && tokio::task::spawn_blocking(crate::capture::x11_size).await.ok().flatten().is_some_and(|size| size != (current.width, current.height));
                     if resized { log::info!("Desktop geometry changed since this connection opened; reinitializing capture"); }
-                    let screen = if current.init_error.is_some() || resized {
+                    let live = wayland::live_outputs();
+                    let screen = if live {
+                        let takeover_input = input.clone();
+                        match tokio::task::spawn_blocking(move || -> Result<(u32, u32), String> {
+                            for _ in 0..3 {
+                                let plan = wayland::prepare_live()?;
+                                match takeover_input.try_takeover_desktop(|| wayland::activate_live(plan)) {
+                                    Ok(size) => return Ok(size),
+                                    Err(wayland::ActivateError::Stale) => continue,
+                                    Err(wayland::ActivateError::Failed(error)) => return Err(error),
+                                }
+                            }
+                            Err("Wayland monitor layout changed during takeover".into())
+                        }).await {
+                            Ok(Ok(size)) => { capture = Arc::new(ScreenCapture::from_wayland_live(size)); Some(capture.clone()) },
+                            Ok(Err(error)) => { log::info!("Desktop request on a tool connection ignored: {error}"); continue; },
+                            Err(_) => { log::warn!("Desktop initialization worker failed"); continue; },
+                        }
+                    } else if current.init_error.is_some() || resized {
                         match tokio::task::spawn_blocking(ScreenCapture::new).await {
                             Ok(Ok(screen)) => { capture = Arc::new(screen); Some(capture.clone()) },
                             Ok(Err(error)) => { log::info!("Desktop request on a tool connection ignored: {error}"); continue; },
                             Err(_) => { log::warn!("Desktop initialization worker failed"); continue; },
                         }
                     } else { None };
-                    video::warm_auto_probe(); video::check_ffmpeg_usable();
-                    input.set_controller(controller);
-                    crate::privacy_screen::set_viewer_controller(controller);
-                    input.bind_portal(screen.as_ref().map_or_else(|| sessions[&ice].capture.portal.clone(), |screen| screen.portal.clone()));
                     // One desktop at a time, as for a new desktop offer. Peers offered as desktops
                     // close; a promoted tool peer only stops its desktop and keeps its tools.
                     let superseded: Vec<String> = sessions.iter().filter(|(id, old)| id.as_str() != ice && old.role.is_desktop())
                         .map(|(id, _)| id.clone()).collect();
                     for id in superseded {
-                        if sessions[&id].desktop { if let Some(old) = sessions.remove(&id) { close_peer(&old.pc).await; } }
+                        if sessions[&id].desktop { if let Some(old) = sessions.remove(&id) { close_peer(&old).await; } }
                         else { sessions[&id].demote(); }
                     }
+                    if !live { input.release_desktop(); }
+                    video::warm_auto_probe(); video::check_ffmpeg_usable();
+                    input.set_controller(controller);
+                    crate::privacy_screen::set_viewer_controller(controller);
+                    input.bind_portal(screen.as_ref().map_or_else(|| sessions[&ice].capture.portal.clone(), |screen| screen.portal.clone()));
                     if let Some(peer) = sessions.get(&ice) { peer.promote(screen); }
                 }
                 SignalingEvent::Disconnected => {

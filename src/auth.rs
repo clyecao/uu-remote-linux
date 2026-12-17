@@ -170,7 +170,7 @@ fn redact_urls(text: &str) -> String {
 
 /// Cloud API and signaling clients ignore ambient HTTP/HTTPS proxy settings by default: a local
 /// proxy that intercepts TLS breaks login and signaling. `UU_USE_PROXY=1` opts back
-/// into reqwest's standard proxy environment handling.
+/// into reqwest's standard proxy environment handling. The viewer can set its own default.
 pub fn http_client_builder() -> reqwest::ClientBuilder {
     // UU signs the original method, path and body. A redirect must never replay
     // that request with account headers or a login ticket at another endpoint.
@@ -181,11 +181,22 @@ pub fn http_client_builder() -> reqwest::ClientBuilder {
         builder.no_proxy()
     }
 }
+pub(crate) static PROXY_DEFAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub(crate) fn proxy_enabled() -> bool {
-    std::env::var("UU_USE_PROXY").ok().as_deref().is_some_and(proxy_requested)
+    proxy_override().unwrap_or_else(|| PROXY_DEFAULT.load(std::sync::atomic::Ordering::Relaxed))
+}
+pub(crate) fn proxy_override() -> Option<bool> {
+    std::env::var_os("UU_USE_PROXY").map(|value| value.to_str().is_some_and(proxy_requested))
 }
 fn proxy_requested(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+fn client_user_agent(version: &str) -> Result<HeaderValue, reqwest::header::InvalidHeaderValue> {
+    let short_version = version.split('.').take(3).collect::<Vec<_>>().join(".");
+    let user_agent = format!("UURemote/{short_version} (Windows NT 10.0; Win64; x64)");
+    HeaderValue::from_str(&user_agent)
 }
 
 impl UUAuthClient {
@@ -269,13 +280,10 @@ impl UUAuthClient {
         let mut headers = HeaderMap::new();
         headers.insert("Content-Type", HeaderValue::from_static("application/json"));
         headers.insert("Accept", HeaderValue::from_static("application/json"));
-        let short_vn = vn.split('.').take(3).collect::<Vec<_>>().join(".");
-        let ua = format!("UURemote/{} (Windows NT 10.0; Win64; x64)", if short_vn.is_empty() { &vn } else { &short_vn });
-        if let Ok(v) = HeaderValue::from_str(&ua) {
-            headers.insert("User-Agent", v);
-        } else {
-            headers.insert("User-Agent", HeaderValue::from_static("UURemote/4.45.0 (Windows NT 10.0; Win64; x64)"));
-        }
+        let user_agent = client_user_agent(&vn).unwrap_or_else(|_| {
+            client_user_agent(crate::config::DEFAULT_CLIENT_VERSION).expect("default client version forms a valid User-Agent")
+        });
+        headers.insert("User-Agent", user_agent);
         if !self.creds.token.is_empty() {
             if let Ok(v) = HeaderValue::from_str(&format!("Bearer {}", self.creds.token)) { headers.insert("Authorization", v); }
             if self.guest_id.is_none() {
@@ -448,12 +456,13 @@ mod guest_tests {
     }
 
     #[test]
-    fn version_headers_report_modern_client_version() {
+    fn version_headers_report_binary_default() {
         let client = UUAuthClient::new(Credentials::default());
         let headers = client.build_headers("GET", "/api/v1/test", "");
-        assert_eq!(headers["x-param-vn"], "4.45.0.4318");
-        assert_eq!(headers["x-param-vc"], "4318");
-        assert_eq!(headers["user-agent"], "UURemote/4.45.0 (Windows NT 10.0; Win64; x64)");
+        let (short_version, version_code) = crate::config::DEFAULT_CLIENT_VERSION.rsplit_once('.').unwrap();
+        assert_eq!(headers["x-param-vn"], crate::config::DEFAULT_CLIENT_VERSION);
+        assert_eq!(headers["x-param-vc"], version_code);
+        assert_eq!(headers["user-agent"], format!("UURemote/{short_version} (Windows NT 10.0; Win64; x64)").as_str());
     }
 }
 
