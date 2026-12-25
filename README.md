@@ -133,6 +133,8 @@ KDE Plasma（KWin）的 Portal 采集在锁屏后仍会继续。主机默认在�
 
 **前提**：锁屏冷连接能出图，要求已保存的 Portal 授权仍有效，或该调用方在 KDE 里已被永久授权；否则 Portal 会弹出授权框，而授权框在锁屏界面之后无人可点，只能收到黑帧（[#266](../../issues/266)）。xdg-desktop-portal 只从 `app-<id>.service` 形式的单元名推出调用方 app_id，默认的 `uuremote-native.service` 得到的是空串。已验证的做法：把服务以 `app-uu\x2dremote\x2dlinux.service` 单元名运行（app_id 为 `uu-remote-linux`），再执行 `flatpak permission-set kde-authorized remote-desktop uu-remote-linux yes`。也可以试设 `UU_PORTAL_APP_ID=uu-remote-linux`，主机通过 Portal Registry（xdg-desktop-portal ≥ 1.19）注册这个 app_id，尚未实机验证。改变 app_id 后，之前保存的 Portal 授权会失效，需要在本机重新授权一次。
 
+**无人值守 / SSH 主机的首次 Portal 授权**：Portal 授权框必须由桌面会话本机确认，之后才会写入恢复令牌（可用 `uuremote-server doctor` 的 `portal consent cache` 确认是否已有缓存，仅统计数量、不读取令牌内容）。KDE Plasma 上主机在发起授权/恢复前会尝试调用 `kscreen-doctor --dpms on` 点亮已熄灭的屏幕，防止授权框弹在黑屏上；等待默认 120 秒（可通过 `UU_PORTAL_CONSENT_TIMEOUT_SECONDS`，30–900 秒调整），超时后主机通过 `SystemMetrics` 上报拒绝并在日志中提示确认本机弹窗或唤醒显示器。终端 / 文件传输 / 端口映射等工具连接开着时，也可以直接响应客户端的「进入桌面」（`SimpleAction 4`）升级启动同一 Portal 桌面会话，不再需要关闭工具窗口重连；若升级时 Portal 授权超时或被拒，仅退回工具模式，不影响当前终端或文件传输。
+
 无需修改现有熄屏和锁屏设置。桌面会话存活期间，主机全程持有 GNOME 的 idle 抑制：空闲熄屏锁屏会终止 Portal 会话、掐断画面和输入，所以抑制随会话一直持有，锁屏、断开、初始化失败，或画面中断且重开失败时释放（健康判定看帧是否真的在送达，不只看 Portal 会话对象是否存活）。没有桌面会话时仍按原策略熄屏和锁屏，手动锁屏也继续生效。锁屏时停止 Portal 输入。KDE 下继续传输真实锁屏画面，GNOME 下隐藏真实画面并发黑帧。独立终端、文件传输和端口映射连接不依赖画面初始化，也不会因桌面重连被关闭。这一恢复路径已覆盖自动化协议与生命周期回归测试，锁屏冷连接后的自动解锁与采集恢复已用官方 Mac 和 iPhone 4.42.0 客户端在 GNOME 实机验证，熄屏等其余场景仍待验收；不支持从整机挂起或休眠状态通过现有控制通道唤醒。
 
 锁屏状态优先通过系统 D-Bus 读取 logind 的 `LockedHint` 并监听变化，正常监测不按秒启动 `loginctl`。尚无图形会话时保持未知并继续监听，登录后由信号触发重新读取。每 30 秒通过 D-Bus 校验会话；D-Bus 异常时每 30 秒重试并使用带超时的 `loginctl` 回退查询，命令路径只解析一次。回退期间状态通知可能延迟；无法读取时保持未知。锁屏程序仍需正确上报 logind 状态，这不改变睡眠、锁屏或远程连接策略。
@@ -456,6 +458,7 @@ systemctl --user restart uuremote-native.service
 | `UU_X11_OUTPUT` | X11 默认采集的显示器名称（`xrandr --listmonitors`），默认主显示器 |
 | `UU_WAYLAND_NO_VIRTUAL_KEYBOARD=1` | 原生 Wayland 不创建虚拟键盘（如 Denial 只把它给自己的输入法），键盘改走 uinput。合成器没有 wlr-virtual-pointer 时鼠标也自动改走 uinput（#72） |
 | `UU_INPUT_BACKEND` | `auto`（默认，Wayland 下可用时用 uinput）/ `uinput` / `native` |
+| `UU_KEY_REPEAT_DELAY_MS` | Wayland / uinput 高延迟防误连发（默认关闭，正整数毫秒如 `600`，范围 100–5000；#135）：非修饰键按 40 ms 短脉冲释放，避免 RTT 抖动延迟松键时触发合成器自动连发；超过该阈值仍按住则按 `UU_KEY_REPEAT_RATE`（默认 `20` 次/秒，范围 0–60，`0` 仅防误连发不连发）由主机合成短脉冲连发，避免与 `wl_keyboard.repeat_info` 叠加；修饰键不受影响 |
 | `UU_GAMEPAD` | 被控端虚拟手柄：默认开启；`=0` 时丢弃 `gpd_*` 输入。需 /dev/uinput 权限（上文 uaccess 规则），X11 桌面同样可用 |
 | `UU_GAMEPAD_RUMBLE` | 手柄震动回传：默认开启；`=0` 时虚拟手柄不注册力反馈，游戏显示为无震动 |
 | `UU_PORTAL_CURSOR_MODE` | 启动时的光标模式：`embedded` 让合成器把指针画进抓屏流，默认隐藏。运行中按客户端发来的相对/绝对位移自动切换；每次切换重建一次 portal 会话，画面和输入短暂中断 |
@@ -694,7 +697,7 @@ GNOME 与官方 Mac 被控端的双向剪贴板尚未验证通过；此修改不
 - 「设置 → 网络」默认直连，也可选择使用代理环境变量。此选项保存在配置文件旁的 `viewer-proxy`，应用于控制端的新连接和扫码登录。
   控制端的命令行与启动窗口都会在启动时读取同一目录的 `env.conf`。实际环境或 `env.conf` 中的 `UU_USE_PROXY` 优先，设置页此时只显示生效的选项。
 - 命令行：`connect DEVICE false - echo legacy [--view-only]`（桌面）、`files DEVICE ls|get|put …`、`terminal DEVICE [SESSION]`、
-  `terminal-ui DEVICE NAME`、`portmap DEVICE LOCAL_PORT HOST PORT`（只监听 127.0.0.1）、`power DEVICE reboot|shutdown`、`unbind DEVICE`（从账号删除设备，启动窗口「更多工具」里也有）、
+  `terminal-ui DEVICE NAME`、`portmap DEVICE LOCAL_PORT HOST PORT [LOCAL_PORT HOST PORT ...]`（只监听 127.0.0.1；同一连接可转发多个本地端口，避免多个会话互踢）、`power DEVICE reboot|shutdown`、`unbind DEVICE`（从账号删除设备，启动窗口「更多工具」里也有）、
   `assist CONNECT_ID`（验证码从 stdin 读取一行，不能作为参数传入）。`uuremote-viewer --help` 查看全部参数。
 - **安全输入 `type`**（向已打开的桌面会话注入键盘，适合锁屏 PIN / 密码；文本永不进 argv）：
   ```sh
@@ -709,7 +712,11 @@ GNOME 与官方 Mac 被控端的双向剪贴板尚未验证通过；此修改不
   **布局**：字符按 **US QWERTY** 物理键位映射（非美式布局的符号/字母可能对不上）。
   **Windows 数字 PIN**：输满位数后系统常会自动提交，一般不必再发 `{Enter}`；若只想填入、不登录，用 `--omit-last N` 省略最后 N 个字符。
   日志与 `--dry-run` 输出只含长度/事件数，不含明文。复用会话时，发送约 1 秒后会保存一帧 PNG（默认写在 `$XDG_RUNTIME_DIR/uu-viewer-type/`，权限 0600），路径打在日志并打印 `snapshot=…`。
-- 桌面窗口中按 Ctrl+Alt+F 打开文件窗口（复用同一连接）。Ctrl+Alt+M 打开控制中心，Ctrl+Alt+G 切换网络状态，Ctrl+Alt+K 切换向被控端发送系统快捷键（键盘捕获）。`UU_VIEWER_AUDIO=0` 关闭声音，`UU_VIEWER_CLIPBOARD=0` 关闭剪贴板，
+- 桌面窗口中按 Ctrl+Alt+F 打开文件窗口（复用同一连接）。Ctrl+Alt+M 打开控制中心，Ctrl+Alt+G 切换网络状态，Ctrl+Alt+K 在「本地优先 / 远端优先」之间切换键盘处理模式（控制中心 → 外设 → 键盘里也可设置）。`viewer.json` 可为两种模式配置快捷键例外（重开远控窗口生效）：
+  - **远端优先**（`"grab_keys": true`）：默认抓取键盘并通过 `zwp_keyboard_shortcuts_inhibit_manager_v1` 抑制合成器全局快捷键，把系统快捷键发送到被控端（例如本机 Super+Tab → Mac 的 Cmd+Tab）；黑名单 `"local_shortcuts": ["Super+F", "Super+L"]` 里的快捷键留在本机执行，不发送到被控端。
+  - **本地优先**（`"grab_keys": false`）：默认把官方 Linux 固定系统快捷键（Meta/Super 组合、Alt+Tab、Alt+Shift+Tab、Alt+Esc、Alt+F4、Ctrl+Esc、Ctrl+Shift+Esc、PrintScreen）以及 Hyprland 下从 `hyprctl binds` 读取的本地绑定留在本机；白名单 `"remote_shortcuts": ["Super+Tab"]` 里的快捷键改为捕获并发送到被控端。白名单为空时不抓取键盘。
+  - 快捷键写法为 `修饰键+按键`，修饰键支持 `Ctrl`/`Alt`/`Shift`/`Super`（`Meta`/`Cmd`/`Win` 同义），按键支持字母、数字、`F1`–`F24`、`Tab`/`Return`/`Escape`/`Space`/方向键等。`Ctrl+Alt+F/M/G/K` 等查看器自身快捷键始终本地处理，不参与列表。命中本地快捷键时通过 Wayland 虚拟键盘（`zwp_virtual_keyboard_v1`）回放，需要合成器支持（Hyprland 已验证）。列表分别只作用于对应模式。
+  Wayland 会话中 viewer 默认让 SDL 使用原生 Wayland 驱动（显式设置 `SDL_VIDEODRIVER` 时除外；原生 Wayland 初始化失败时自动回退到自动选择的驱动，如 X11/XWayland）；手动选择 X11 驱动时窗口运行在 XWayland，键盘抓取无法阻止合成器的全局快捷键。`UU_VIEWER_AUDIO=0` 关闭声音，`UU_VIEWER_CLIPBOARD=0` 关闭剪贴板，
   `UU_VIEWER_VIEW_ONLY=1` 只看不控，`UU_VIEWER_FFMPEG` 指定 ffmpeg 路径。
 - **走中继还是直连**（`UU_VIEWER_FORCE_RELAY`）：默认跟随云端下发的 `force_relay`。设为 `1` 时改为只走云端的
   TURN 中继，不再让直连候选参与竞争——双方都在 NAT 后时，直连路径可能远慢于中继。实测连官方 macOS 主机，
@@ -721,13 +728,13 @@ GNOME 与官方 Mac 被控端的双向剪贴板尚未验证通过；此修改不
 - 按被控端原始分辨率解码，窗口缩放使用线性过滤；分辨率变化时按每帧实际尺寸读取，保留解码器的视频参数和参考帧，避免停在首帧。`UU_VIEWER_SIZE=WxH` 可改为固定的留黑边画布。
 - 如果远控时触摸板自然滚动与本机方向相反，在远控窗口启用 **控制中心 → 外设 → 跟随本机自然滚动**。
   普通鼠标滚轮方向保持不变；触摸板的纵向、横向及精细自然滚动立即生效。选择记在 `~/.config/uuremote/viewer.json` 的 `follow_natural_scroll` 中（默认 `false`），下次连接自动沿用。
+- 分辨率在 **控制中心 → 显示屏 → 分辨率** 中选择「跟随被控端」或「跟随当前窗口」。选择「跟随当前窗口」后，全屏、最大化或改大小时会在窗口停止变化约 150 毫秒后自动发送新请求（相同请求去重）；手动再次点选「跟随当前窗口」会立即重发（便于被控端拒绝后重试）。官方 Mac 被控端只接受其公布的屏幕模式：viewer 会解析被控端的 `ScreenSources`，从当前屏幕支持的档位中选择最接近窗口的一档，并带上屏幕 ID、逻辑尺寸和像素尺寸；同时会把画质切换并保存为「原画 20M」（`viewer.json` 的 `quality`，会影响之后的连接），因为自动/高清档会把 Mac 码流分辨率压回 1080p/1440p。非 Mac 被控端（含本项目 Linux 主机）仍直接请求当前窗口尺寸（有屏幕信息时附带当前屏幕 ID，避免调整窗口时切回默认屏幕）；缺少屏幕信息时回退到该行为。
 
 SDL 远程画面窗口关闭本地输入法的文本组合，按物理键转发；输入中文时请使用被控端的输入法及其中英切换键（例如 Shift）。
 
 控制中心按实际字体字号绘制，菜单正文默认 16 像素；中文字体也保持可读大小。需要进一步放大时，可用 `UU_VIEWER_UI_SCALE=1.5 uuremote-viewer ui`，同时放大菜单、控制按钮和点击区域。
 
-Mac 目标使用 macOS 原生键码，Windows / Linux 目标保留 Windows VK。键盘按物理键位置转发，不自动把 Ctrl 改成 Command；
-控制 Mac 时，PC 键盘的 Super / Win 键对应 Command。仅接受已验证的目标平台值 1（Windows / 本项目 Linux 主机）和 4（Mac），
+Mac 目标使用 macOS 原生键码，Windows / Linux 目标保留 Windows VK。连接 Mac 主机时，长按普通键会跟随本机按键重复重发 `kbd_press`（因为 macOS 合成按键事件不做硬件自动连发；Windows / Linux 主机仍由远端自身处理连发，不会双份连发）。键盘默认按物理键位置转发，不自动把 Ctrl 改成 Command，PC 键盘的 Super / Win 键对应 Command；如需在控制 Mac 时使用 Linux/Windows 习惯的复制粘贴，可在 **控制中心 → 外设 → Mac 主机编辑快捷键（Ctrl → Cmd）**（`viewer.json` 的 `mac_shortcuts`，或 `UU_VIEWER_MAC_SHORTCUTS=1`）开启可选映射，仅把 `Ctrl(+Shift)+A/C/F/V/X/Z` 改写为 `Cmd`，其余 `Ctrl` 组合（如终端中断以外的控制键、`Ctrl+Alt+*`）保持原始 Control。仅接受已验证的目标平台值 1（Windows / 本项目 Linux 主机）和 4（Mac），
 未知值会报错，不猜测键码。账号连接缺少平台字段时查询目标设备；远程协助必须由连接响应提供平台。只看模式不需要此识别。
 媒体键和部分 JIS 专用键尚未映射；远程协助的 Mac 平台识别及 ISO / JIS 键盘尚未实机验收。
 
